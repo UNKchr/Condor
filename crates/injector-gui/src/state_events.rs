@@ -5,6 +5,7 @@ use injector_domain::error::DomainError;
 use injector_domain::model::process::{Architecture, ProcessId, ProcessInfo};
 
 use crate::app_state::AppState;
+use crate::state_types::{ModulesLoadState, TargetSelection};
 
 const MAX_UI_LOG_ENTRIES: usize = 500;
 
@@ -12,11 +13,7 @@ impl AppState {
     pub(crate) fn apply_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::PrivilegeLevelUpdated(level) => self.privilege = Some(level),
-            AppEvent::ProcessesUpdated(list) => {
-                self.refresh_in_flight = false;
-                self.processes = list;
-                self.rebuild_filtered_indices();
-            }
+            AppEvent::ProcessesUpdated(list) => self.handle_processes_updated(list),
             AppEvent::DllInspected {
                 request_id,
                 path,
@@ -28,6 +25,17 @@ impl AppState {
                     self.last_error = None;
                 }
             }
+            AppEvent::ModulesLoaded {
+                request_id,
+                pid,
+                modules,
+            } => self.handle_modules_loaded(request_id, pid, modules),
+            AppEvent::ModuleEjected(outcome) => {
+                if self.selected_target.pid() == Some(outcome.target_pid) {
+                    self.request_modules_for(outcome.target_pid);
+                }
+            }
+            AppEvent::HistoryUpdated(records) => self.history = records,
             AppEvent::StateChanged(next) => {
                 self.operation_state = next;
                 if !next.is_busy() {
@@ -35,20 +43,55 @@ impl AppState {
                 }
             }
             AppEvent::InjectionProgress(_) => {}
-            AppEvent::InjectionSucceeded(outcome) => {
-                self.injection_dispatch_pending = false;
-                self.last_outcome = Some(outcome);
-                self.last_error = None;
-            }
+            AppEvent::InjectionSucceeded(outcome) => self.handle_injection_succeeded(outcome),
             AppEvent::OperationFailed {
                 context,
                 request_id,
                 error,
-            } => {
-                self.handle_operation_failed(context, request_id, error);
-            }
+            } => self.handle_operation_failed(context, request_id, error),
             AppEvent::Log(entry) => self.push_log_entry(entry),
         }
+    }
+
+    fn handle_modules_loaded(
+        &mut self,
+        request_id: u64,
+        pid: ProcessId,
+        modules: Vec<injector_domain::model::injection::LoadedModule>,
+    ) {
+        if request_id == self.modules_generation && self.selected_target.pid() == Some(pid) {
+            self.modules_state = ModulesLoadState::Idle;
+            self.loaded_modules = modules;
+        }
+    }
+
+    fn handle_injection_succeeded(
+        &mut self,
+        outcome: injector_domain::model::injection::InjectionOutcome,
+    ) {
+        self.injection_dispatch_pending = false;
+        let pid = outcome.target_pid;
+        self.last_outcome = Some(outcome);
+        self.last_error = None;
+        if self.selected_target.pid() == Some(pid) {
+            self.request_modules_for(pid);
+        }
+    }
+
+    fn handle_processes_updated(&mut self, list: Vec<ProcessInfo>) {
+        self.refresh_in_flight = false;
+        self.processes = list;
+        if let Some(pid) = self.selected_target.pid() {
+            let still_present = self.processes.iter().any(|p| p.pid == pid);
+            if still_present {
+                self.selected_target = TargetSelection::Active(pid);
+            } else {
+                self.selected_target = TargetSelection::Exited(pid);
+                self.loaded_modules.clear();
+                self.modules_state = ModulesLoadState::Idle;
+            }
+        }
+        self.rebuild_filtered_indices();
     }
 
     pub(crate) fn rebuild_filtered_indices(&mut self) {
@@ -76,6 +119,12 @@ impl AppState {
         if context == "inspect_dll" {
             if request_id == Some(self.inspect_generation) {
                 self.last_error = Some(error);
+            }
+            return;
+        }
+        if context == "list_modules" {
+            if request_id == Some(self.modules_generation) {
+                self.modules_state = ModulesLoadState::Idle;
             }
             return;
         }

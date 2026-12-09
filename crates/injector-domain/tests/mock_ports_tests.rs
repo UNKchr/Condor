@@ -144,10 +144,13 @@ impl PeInspector for MockPeInspector {
             format: PeFormat::Pe32Plus,
             is_dll: true,
             is_dotnet: false,
+            is_dotnet_il_only: false,
             subsystem: PeSubsystem::WindowsCui,
             entry_point_rva: 0x1200,
             image_size: 0x6000,
             section_count: 5,
+            dependencies: Vec::new(),
+            sha256: None,
         })
     }
 }
@@ -232,7 +235,9 @@ fn build_validated_request() -> Result<ValidatedInjectionRequest, DomainError> {
         architecture: Some(Architecture::X64),
         session_id: Some(1),
         creation_time: Some(42_000),
+        integrity_level: None,
         accessible: true,
+        injectable: true,
     }]);
 
     let target = enumerator

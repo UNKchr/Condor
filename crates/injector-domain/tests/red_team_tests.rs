@@ -27,7 +27,9 @@ fn sample_process(pid: u32) -> ProcessInfo {
         architecture: Some(Architecture::X64),
         session_id: Some(1),
         creation_time: None,
+        integrity_level: None,
         accessible: true,
+        injectable: true,
     }
 }
 
@@ -39,10 +41,13 @@ fn sample_pe(path: &str) -> PeMetadata {
         format: PeFormat::Pe32Plus,
         is_dll: true,
         is_dotnet: false,
+        is_dotnet_il_only: false,
         subsystem: PeSubsystem::WindowsCui,
         entry_point_rva: 0x1000,
         image_size: 0x4000,
         section_count: 4,
+        dependencies: Vec::new(),
+        sha256: None,
     }
 }
 

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::theme::ActiveTheme;
@@ -19,6 +20,7 @@ use injector_domain::model::process::{
 use injector_domain::model::progress::{InjectionEvent, InjectionStage, OperationState};
 use injector_domain::ports::enumerator::ProcessEnumerator;
 use injector_domain::ports::handle::{ProcessHandle, ProcessOpener};
+use injector_domain::ports::module_inspector::{NoopModuleEjector, NoopModuleInspector};
 use injector_domain::ports::pe_inspector::PeInspector;
 use injector_domain::ports::strategy::{InjectionStrategy, ProgressSink};
 use injector_domain::validation::ValidationContext;
@@ -40,7 +42,9 @@ impl ProcessEnumerator for UiMockEnumerator {
                 architecture: Some(Architecture::host()),
                 session_id: Some(1),
                 creation_time: None,
+                integrity_level: None,
                 accessible: true,
+                injectable: true,
             },
             ProcessInfo {
                 pid: ProcessId::from_raw(300),
@@ -50,7 +54,9 @@ impl ProcessEnumerator for UiMockEnumerator {
                 architecture: Some(Architecture::X86),
                 session_id: Some(1),
                 creation_time: None,
+                integrity_level: None,
                 accessible: true,
+                injectable: true,
             },
         ])
     }
@@ -85,10 +91,13 @@ impl PeInspector for UiMockInspector {
             format: PeFormat::Pe32Plus,
             is_dll: true,
             is_dotnet: false,
+            is_dotnet_il_only: false,
             subsystem: PeSubsystem::WindowsCui,
             entry_point_rva: 0x1000,
             image_size: 0x4000,
             section_count: 4,
+            dependencies: Vec::new(),
+            sha256: None,
         })
     }
 }
@@ -144,6 +153,8 @@ fn build_mock_service() -> InjectionService {
         opener: Box::new(UiMockOpener),
         pe_inspector: Box::new(UiMockInspector),
         path_resolver: Box::new(UiMockResolver),
+        module_inspector: Arc::new(NoopModuleInspector),
+        module_ejector: Box::new(NoopModuleEjector),
         strategies: vec![Box::new(UiMockStrategy)],
         validation_ctx: ValidationContext {
             injector_arch: Architecture::host(),

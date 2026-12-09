@@ -50,7 +50,7 @@ pub fn validate_injection_request(
     canonical_dll_path: PathBuf,
 ) -> Result<ValidatedInjectionRequest, DomainError> {
     validate_target_pid(ctx.injector_pid, request.target_pid, target)?;
-    if !target.accessible {
+    if !target.accessible || !target.injectable {
         return Err(DomainError::AccessDenied {
             pid: target.pid,
             operation: "validate_injection_request",

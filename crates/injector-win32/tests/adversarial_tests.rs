@@ -276,10 +276,13 @@ fn load_library_strategy_must_reject_non_zero_ntstatus_crash_when_module_not_loa
         format: PeFormat::Pe32Plus,
         is_dll: true,
         is_dotnet: false,
+        is_dotnet_il_only: false,
         subsystem: PeSubsystem::WindowsCui,
         entry_point_rva: 0x1000,
         image_size: 0x4000,
         section_count: 4,
+        dependencies: Vec::new(),
+        sha256: None,
     };
     let target = ProcessInfo {
         pid: target_pid,
@@ -289,7 +292,9 @@ fn load_library_strategy_must_reject_non_zero_ntstatus_crash_when_module_not_loa
         architecture: Some(Architecture::host()),
         session_id: Some(1),
         creation_time: None,
+        integrity_level: None,
         accessible: true,
+        injectable: true,
     };
     let ctx = ValidationContext {
         injector_arch: Architecture::host(),
@@ -322,10 +327,13 @@ fn load_library_strategy_must_not_fail_when_4gb_aligned_low32_is_zero() -> Resul
         format: PeFormat::Pe32Plus,
         is_dll: true,
         is_dotnet: false,
+        is_dotnet_il_only: false,
         subsystem: PeSubsystem::WindowsCui,
         entry_point_rva: 0x1000,
         image_size: 0x4000,
         section_count: 4,
+        dependencies: Vec::new(),
+        sha256: None,
     };
     let target = ProcessInfo {
         pid: target_pid,
@@ -335,7 +343,9 @@ fn load_library_strategy_must_not_fail_when_4gb_aligned_low32_is_zero() -> Resul
         architecture: Some(Architecture::host()),
         session_id: Some(1),
         creation_time: None,
+        integrity_level: None,
         accessible: true,
+        injectable: true,
     };
     let ctx = ValidationContext {
         injector_arch: Architecture::host(),

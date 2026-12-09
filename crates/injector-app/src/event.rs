@@ -5,10 +5,12 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use injector_domain::error::DomainError;
-use injector_domain::model::injection::InjectionOutcome;
+use injector_domain::model::injection::{EjectOutcome, InjectionOutcome, LoadedModule};
 use injector_domain::model::pe::PeMetadata;
-use injector_domain::model::process::{PrivilegeLevel, ProcessInfo};
+use injector_domain::model::process::{PrivilegeLevel, ProcessId, ProcessInfo};
 use injector_domain::model::progress::{InjectionEvent, InjectionStage, OperationState};
+
+use crate::history::InjectionRecord;
 
 /// Severity classification for UI event console entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +79,19 @@ pub enum AppEvent {
         /// Parsed PE32/PE32+ metadata.
         metadata: PeMetadata,
     },
+    /// Loaded modules snapshot for a target process.
+    ModulesLoaded {
+        /// Correlation ID copied from [`crate::command::AppCommand::ListModules`].
+        request_id: u64,
+        /// Target process ID.
+        pid: ProcessId,
+        /// Sorted list of loaded modules.
+        modules: Vec<LoadedModule>,
+    },
+    /// Remote DLL ejection (`FreeLibrary`) completed.
+    ModuleEjected(EjectOutcome),
+    /// Synchronized snapshot of recorded injection attempts (chronological).
+    HistoryUpdated(Vec<InjectionRecord>),
     /// Workflow state machine transitioned to a new state.
     StateChanged(OperationState),
     /// Fine-grained injection stage event.
@@ -87,7 +102,7 @@ pub enum AppEvent {
     OperationFailed {
         /// Short name of the failed operation (e.g. `"inspect_dll"`, `"inject"`).
         context: &'static str,
-        /// Correlation ID when the failure belongs to a tracked request (e.g. `InspectDll`).
+        /// Correlation ID when the failure belongs to a tracked request.
         request_id: Option<u64>,
         /// Typed error reason.
         error: DomainError,

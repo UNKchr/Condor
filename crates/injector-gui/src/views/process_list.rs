@@ -5,6 +5,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt, UniformListScrollHandle, div, px,
@@ -26,7 +27,10 @@ pub fn render_process_list(
     let only_compat = snap.only_compatible_arch();
     let total = snap.total_process_count();
     let shown = snap.filtered_process_count();
-    let list_state = state.clone();
+    let exited_pid = snap
+        .selected_target_exited()
+        .then(|| snap.selected_pid())
+        .flatten();
 
     v_flex()
         .id("process-panel")
@@ -44,27 +48,54 @@ pub fn render_process_list(
             only_compat,
             cx,
         ))
-        .child(
-            div().flex_1().w_full().overflow_hidden().p(px(6.0)).child(
-                uniform_list("process-scroll-list", shown, move |range, _window, cx| {
-                    let snap = list_state.read(cx);
-                    let selected_pid = snap.selected_pid();
-                    range
-                        .filter_map(|visible_idx| {
-                            let proc_info = snap.filtered_process_at(visible_idx)?;
-                            Some(div().w_full().pb(px(4.0)).child(render_process_row(
-                                &list_state,
-                                proc_info,
-                                selected_pid,
-                                cx,
-                            )))
-                        })
-                        .collect()
+        .when_some(exited_pid, |this, pid| {
+            this.child(render_exited_banner(pid, cx))
+        })
+        .child(render_virtual_rows(state, shown, scroll_handle))
+}
+
+fn render_exited_banner(pid: ProcessId, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    div()
+        .id(ElementId::Name("target-exited-banner".into()))
+        .test_support()
+        .mx(px(8.0))
+        .mt(px(6.0))
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(theme.warning)
+        .text_xs()
+        .text_color(theme.warning)
+        .child(format!("Previously selected PID {pid} has exited."))
+}
+
+fn render_virtual_rows(
+    state: &Entity<AppState>,
+    shown: usize,
+    scroll_handle: &UniformListScrollHandle,
+) -> impl IntoElement {
+    let list_state = state.clone();
+    div().flex_1().w_full().overflow_hidden().p(px(6.0)).child(
+        uniform_list("process-scroll-list", shown, move |range, _window, cx| {
+            let snap = list_state.read(cx);
+            let selected_pid = snap.selected_pid();
+            range
+                .filter_map(|visible_idx| {
+                    let proc_info = snap.filtered_process_at(visible_idx)?;
+                    Some(div().w_full().pb(px(4.0)).child(render_process_row(
+                        &list_state,
+                        proc_info,
+                        selected_pid,
+                        cx,
+                    )))
                 })
-                .track_scroll(scroll_handle)
-                .size_full(),
-            ),
-        )
+                .collect()
+        })
+        .track_scroll(scroll_handle)
+        .size_full(),
+    )
 }
 
 fn render_filter_header(
@@ -165,11 +196,16 @@ fn render_process_row(
 
 fn render_process_label(proc_info: &ProcessInfo, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let access = if proc_info.accessible {
-        "Accessible"
+    let access = if proc_info.injectable {
+        "Injectable"
+    } else if proc_info.accessible {
+        "Elevated/Locked"
     } else {
         "Access Denied"
     };
+    let integrity = proc_info
+        .integrity_level
+        .map_or_else(String::new, |lvl| format!("  •  {lvl}"));
 
     v_flex()
         .gap(px(2.0))
@@ -187,7 +223,7 @@ fn render_process_label(proc_info: &ProcessInfo, cx: &App) -> impl IntoElement +
                 .text_xs()
                 .whitespace_nowrap()
                 .text_color(theme.muted_foreground)
-                .child(format!("PID {}  •  {access}", proc_info.pid)),
+                .child(format!("PID {}  •  {access}{integrity}", proc_info.pid)),
         )
 }
 

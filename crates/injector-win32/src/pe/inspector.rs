@@ -1,4 +1,5 @@
-//! Filesystem-backed [`PeInspector`] implementation using seek-based incremental header reads.
+//! Filesystem-backed [`PeInspector`] implementation using seek-based incremental header reads,
+//! Import Table inspection, CLR `ILONLY` flag inspection, and streaming SHA-256 hashing.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -8,7 +9,9 @@ use injector_domain::error::DomainError;
 use injector_domain::model::pe::PeMetadata;
 use injector_domain::ports::pe_inspector::PeInspector;
 
-use crate::pe::parser::{parse_dos_offset, parse_pe_nt_headers};
+use crate::pe::hash::compute_file_sha256;
+use crate::pe::imports::inspect_imports_and_clr;
+use crate::pe::parser::{parse_dos_offset, parse_pe_nt_headers_detailed};
 
 /// Initial NT+COFF+Optional+section header read (covers >99% of PE images in one small read).
 const INITIAL_NT_HEADERS_READ_BYTES: u64 = 4_096;
@@ -35,8 +38,21 @@ impl PeInspector for Win32PeInspector {
 
         let pe_offset = parse_dos_offset(&dos_buf, file_size)?;
         let nt_buf = read_nt_headers_incrementally(&mut file, path, file_size, pe_offset)?;
+        let mut parsed = parse_pe_nt_headers_detailed(path, file_size, pe_offset, &nt_buf)?;
 
-        parse_pe_nt_headers(path, file_size, pe_offset, &nt_buf).map_err(DomainError::from)
+        let (dependencies, is_il_only) = inspect_imports_and_clr(
+            &mut file,
+            path,
+            parsed.metadata.architecture,
+            parsed.import_dir,
+            parsed.clr_dir,
+            &parsed.sections,
+        );
+        parsed.metadata.dependencies = dependencies;
+        parsed.metadata.is_dotnet_il_only = is_il_only;
+        parsed.metadata.sha256 = Some(compute_file_sha256(&mut file, path)?);
+
+        Ok(parsed.metadata)
     }
 }
 
@@ -70,8 +86,6 @@ fn read_nt_headers_incrementally(
     Ok(nt_buf)
 }
 
-/// Computes `4 (NT sig) + 20 (COFF) + SizeOfOptionalHeader + NumberOfSections * 40` from the
-/// initial read so large section tables trigger one bounded follow-up read.
 fn estimate_exact_headers_len(nt_buf: &[u8]) -> u64 {
     if nt_buf.len() < NT_COFF_PREFIX_LEN {
         return 0;

@@ -23,7 +23,7 @@ use crate::raii::handle::SafeHandle;
 use crate::utf16::{strip_verbatim_prefix_if_short, strip_verbatim_wide_for_compare};
 
 const SNAPSHOT_RETRIES: usize = 5;
-const INITIAL_MODULE_PATH_LEN: usize = 512;
+pub(super) const INITIAL_MODULE_PATH_LEN: usize = 512;
 const MAX_MODULE_PATH_LEN: usize = 32_768;
 
 /// Concrete Win32 [`ModuleInspector`] backed by PSAPI (`EnumProcessModulesEx`) with `ToolHelp` fallback.
@@ -33,6 +33,16 @@ pub struct Win32ModuleInspector;
 impl ModuleInspector for Win32ModuleInspector {
     fn find_module_base(&self, pid: ProcessId, dll_path: &Path) -> Option<u64> {
         find_loaded_module_base(pid, dll_path)
+    }
+
+    fn list_modules(
+        &self,
+        pid: ProcessId,
+    ) -> Result<
+        Vec<injector_domain::model::injection::LoadedModule>,
+        injector_domain::error::DomainError,
+    > {
+        crate::strategy::module_list::list_loaded_modules(pid)
     }
 }
 
@@ -84,7 +94,7 @@ fn find_via_psapi(pid: ProcessId, expected_wide: &[u16]) -> PsapiLookup {
     PsapiLookup::NotLoaded
 }
 
-fn enum_process_modules(process: &SafeHandle) -> Option<Vec<HMODULE>> {
+pub(super) fn enum_process_modules(process: &SafeHandle) -> Option<Vec<HMODULE>> {
     let mut capacity = 128_usize;
     for _ in 0..8 {
         let mut modules = vec![HMODULE::default(); capacity];
@@ -114,7 +124,7 @@ fn enum_process_modules(process: &SafeHandle) -> Option<Vec<HMODULE>> {
     None
 }
 
-fn query_module_filename_wide(
+pub(super) fn query_module_filename_wide(
     process: &SafeHandle,
     module: HMODULE,
     buffer: &mut Vec<u16>,

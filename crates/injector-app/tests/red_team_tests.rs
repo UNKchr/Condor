@@ -23,9 +23,11 @@ use injector_domain::model::process::{
 use injector_domain::model::progress::{InjectionEvent, InjectionStage, OperationState};
 use injector_domain::ports::enumerator::ProcessEnumerator;
 use injector_domain::ports::handle::{ProcessHandle, ProcessOpener};
+use injector_domain::ports::module_inspector::{NoopModuleEjector, NoopModuleInspector};
 use injector_domain::ports::pe_inspector::PeInspector;
 use injector_domain::ports::strategy::{InjectionStrategy, ProgressSink};
 use injector_domain::validation::ValidationContext;
+use std::sync::Arc;
 
 struct MockEnum(Vec<ProcessInfo>);
 
@@ -61,10 +63,13 @@ impl PeInspector for MockInspector {
             format: PeFormat::Pe32Plus,
             is_dll: true,
             is_dotnet: false,
+            is_dotnet_il_only: false,
             subsystem: PeSubsystem::WindowsCui,
             entry_point_rva: 0x1000,
             image_size: 0x4000,
             section_count: 4,
+            dependencies: Vec::new(),
+            sha256: None,
         })
     }
 }
@@ -172,13 +177,17 @@ fn build_service(mode: Mode, resolver: Box<dyn PathResolver>) -> InjectionServic
         architecture: Some(Architecture::X64),
         session_id: Some(1),
         creation_time: None,
+        integrity_level: None,
         accessible: true,
+        injectable: true,
     };
     InjectionService::new(ServiceDependencies {
         enumerator: Box::new(MockEnum(vec![target])),
         opener: Box::new(MockOpener),
         pe_inspector: Box::new(MockInspector),
         path_resolver: resolver,
+        module_inspector: Arc::new(NoopModuleInspector),
+        module_ejector: Box::new(NoopModuleEjector),
         strategies: vec![Box::new(TrickStrategy(mode))],
         validation_ctx: ValidationContext {
             injector_arch: Architecture::X64,

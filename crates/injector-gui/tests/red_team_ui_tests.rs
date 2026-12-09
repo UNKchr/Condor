@@ -21,6 +21,7 @@ use injector_domain::model::process::{
 use injector_domain::model::progress::{InjectionEvent, InjectionStage, OperationState};
 use injector_domain::ports::enumerator::ProcessEnumerator;
 use injector_domain::ports::handle::{ProcessHandle, ProcessOpener};
+use injector_domain::ports::module_inspector::{NoopModuleEjector, NoopModuleInspector};
 use injector_domain::ports::pe_inspector::PeInspector;
 use injector_domain::ports::strategy::{InjectionStrategy, ProgressSink};
 use injector_domain::validation::ValidationContext;
@@ -79,10 +80,13 @@ impl PeInspector for ConfigurableInspector {
             format: PeFormat::Pe32Plus,
             is_dll: self.is_dll,
             is_dotnet: false,
+            is_dotnet_il_only: false,
             subsystem: PeSubsystem::WindowsCui,
             entry_point_rva: 0x1000,
             image_size: 0x4000,
             section_count: 4,
+            dependencies: Vec::new(),
+            sha256: None,
         })
     }
 }
@@ -138,7 +142,9 @@ fn proc_entry(pid: u32, name: &str, arch: Architecture, accessible: bool) -> Pro
         architecture: Some(arch),
         session_id: Some(1),
         creation_time: None,
+        integrity_level: None,
         accessible,
+        injectable: accessible,
     }
 }
 
@@ -155,6 +161,8 @@ fn build_service(
         opener: Box::new(UnusedOpener),
         pe_inspector: Box::new(ConfigurableInspector { is_dll }),
         path_resolver: Box::new(PassResolver),
+        module_inspector: Arc::new(NoopModuleInspector),
+        module_ejector: Box::new(NoopModuleEjector),
         strategies: vec![Box::new(CountingStrategy {
             calls: inject_calls,
         })],
@@ -446,6 +454,8 @@ async fn ui_coalesces_duplicate_refresh_requests_while_in_flight(cx: &mut TestAp
         opener: Box::new(UnusedOpener),
         pe_inspector: Box::new(ConfigurableInspector { is_dll: true }),
         path_resolver: Box::new(PassResolver),
+        module_inspector: Arc::new(NoopModuleInspector),
+        module_ejector: Box::new(NoopModuleEjector),
         strategies: vec![Box::new(CountingStrategy {
             calls: Arc::new(AtomicUsize::new(0)),
         })],

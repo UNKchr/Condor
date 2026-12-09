@@ -1,10 +1,10 @@
-//! Win32 system symbol resolution and UTF-16 byte encoding for remote loading.
+//! Win32 system symbol resolution and UTF-16 byte encoding for remote loading/unloading.
 
 use std::ffi::OsStr;
 
 use injector_domain::error::DomainError;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::core::{s, w};
+use windows::core::{PCSTR, s, w};
 
 use crate::error::{last_win32_error, win32_code_from_error};
 use crate::utf16::encode_utf16_nul;
@@ -16,23 +16,40 @@ use crate::utf16::encode_utf16_nul;
 /// Returns [`DomainError::SymbolResolutionFailed`] if `kernel32.dll` or `LoadLibraryW` cannot be
 /// resolved.
 pub(super) fn resolve_load_library_w() -> Result<usize, DomainError> {
+    resolve_kernel32_symbol(s!("LoadLibraryW"), "LoadLibraryW")
+}
+
+/// Resolves the address of `kernel32!FreeLibrary` in the current process.
+///
+/// # Errors
+///
+/// Returns [`DomainError::SymbolResolutionFailed`] if `kernel32.dll` or `FreeLibrary` cannot be
+/// resolved.
+pub(super) fn resolve_free_library() -> Result<usize, DomainError> {
+    resolve_kernel32_symbol(s!("FreeLibrary"), "FreeLibrary")
+}
+
+fn resolve_kernel32_symbol(
+    symbol_cstr: PCSTR,
+    symbol_name: &'static str,
+) -> Result<usize, DomainError> {
     // SAFETY: `w!("kernel32.dll")` is a static NUL-terminated UTF-16 string and `kernel32.dll` is
     // permanently mapped in every Win32 process.
     let module = unsafe { GetModuleHandleW(w!("kernel32.dll")) }.map_err(|err| {
         DomainError::SymbolResolutionFailed {
             module: "kernel32.dll",
-            symbol: "LoadLibraryW",
+            symbol: symbol_name,
             code: win32_code_from_error(&err),
         }
     })?;
 
-    // SAFETY: `module` is a valid handle to `kernel32.dll` and `s!("LoadLibraryW")` is a static
+    // SAFETY: `module` is a valid handle to `kernel32.dll` and `symbol_cstr` is a static
     // NUL-terminated ASCII symbol name.
-    let proc = unsafe { GetProcAddress(module, s!("LoadLibraryW")) };
+    let proc = unsafe { GetProcAddress(module, symbol_cstr) };
     proc.map(|func| func as usize)
         .ok_or_else(|| DomainError::SymbolResolutionFailed {
             module: "kernel32.dll",
-            symbol: "LoadLibraryW",
+            symbol: symbol_name,
             code: last_win32_error().0,
         })
 }

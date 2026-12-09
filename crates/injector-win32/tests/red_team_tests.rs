@@ -245,10 +245,13 @@ fn validated_mock_request(
         format: PeFormat::Pe32Plus,
         is_dll: true,
         is_dotnet: false,
+        is_dotnet_il_only: false,
         subsystem: PeSubsystem::WindowsCui,
         entry_point_rva: 0x1000,
         image_size: 0x4000,
         section_count: 4,
+        dependencies: Vec::new(),
+        sha256: None,
     };
     let target = ProcessInfo {
         pid: target_pid,
@@ -258,7 +261,9 @@ fn validated_mock_request(
         architecture: Some(Architecture::host()),
         session_id: Some(1),
         creation_time: None,
+        integrity_level: None,
         accessible: true,
+        injectable: true,
     };
     let ctx = ValidationContext {
         injector_arch: Architecture::host(),
@@ -423,11 +428,10 @@ impl ProcessOpener for RecycledPidOpener {
     }
 }
 
-#[test]
-fn red_team_load_library_must_abort_on_pid_reuse_creation_time_mismatch() -> Result<(), DomainError>
-{
-    let self_pid = ProcessId::from_raw(std::process::id());
-    let target_pid = ProcessId::from_raw(self_pid.as_u32().saturating_add(7));
+fn build_pid_reuse_request(
+    self_pid: ProcessId,
+    target_pid: ProcessId,
+) -> Result<injector_domain::model::injection::ValidatedInjectionRequest, DomainError> {
     let dll = PathBuf::from(r"C:\NonExistent\pid_reuse.dll");
     let pe = PeMetadata {
         path: dll.clone(),
@@ -436,10 +440,13 @@ fn red_team_load_library_must_abort_on_pid_reuse_creation_time_mismatch() -> Res
         format: PeFormat::Pe32Plus,
         is_dll: true,
         is_dotnet: false,
+        is_dotnet_il_only: false,
         subsystem: PeSubsystem::WindowsCui,
         entry_point_rva: 0x1000,
         image_size: 0x4000,
         section_count: 4,
+        dependencies: Vec::new(),
+        sha256: None,
     };
     let target = ProcessInfo {
         pid: target_pid,
@@ -449,14 +456,24 @@ fn red_team_load_library_must_abort_on_pid_reuse_creation_time_mismatch() -> Res
         architecture: Some(Architecture::host()),
         session_id: Some(1),
         creation_time: Some(100_000),
+        integrity_level: None,
         accessible: true,
+        injectable: true,
     };
     let ctx = ValidationContext {
         injector_arch: Architecture::host(),
         injector_pid: self_pid,
     };
     let req = InjectionRequest::new(target_pid, dll.clone(), InjectionMethod::LoadLibraryW);
-    let validated = validate_injection_request(ctx, &req, &target, &pe, dll)?;
+    validate_injection_request(ctx, &req, &target, &pe, dll)
+}
+
+#[test]
+fn red_team_load_library_must_abort_on_pid_reuse_creation_time_mismatch() -> Result<(), DomainError>
+{
+    let self_pid = ProcessId::from_raw(std::process::id());
+    let target_pid = ProcessId::from_raw(self_pid.as_u32().saturating_add(7));
+    let validated = build_pid_reuse_request(self_pid, target_pid)?;
 
     let alloc_called = Arc::new(AtomicBool::new(false));
     let opener = RecycledPidOpener {

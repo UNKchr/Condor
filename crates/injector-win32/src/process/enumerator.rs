@@ -5,7 +5,9 @@ use std::mem::size_of;
 use std::path::PathBuf;
 
 use injector_domain::error::DomainError;
-use injector_domain::model::process::{Architecture, PrivilegeLevel, ProcessId, ProcessInfo};
+use injector_domain::model::process::{
+    Architecture, IntegrityLevel, PrivilegeLevel, ProcessId, ProcessInfo,
+};
 use injector_domain::ports::enumerator::ProcessEnumerator;
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, WIN32_ERROR,
@@ -20,6 +22,7 @@ use windows::Win32::System::Threading::{
 use crate::error::map_os_error;
 use crate::privilege::query_current_privilege_level;
 use crate::process::arch::{detect_process_architecture, query_process_creation_time};
+use crate::process::integrity::{probe_injectable, query_process_integrity};
 use crate::process::query::{
     INITIAL_IMAGE_PATH_LEN, is_handle_alive, query_image_path, query_session_id,
 };
@@ -81,6 +84,8 @@ impl ProcessEnumerator for Win32ProcessEnumerator {
         let architecture = detect_process_architecture(pid, &handle).ok();
         let executable_path = query_image_path(&handle, &mut path_buf);
         let creation_time = query_process_creation_time(pid, &handle).ok();
+        let integrity_level = query_process_integrity(&handle);
+        let injectable = probe_injectable(pid);
         let name = executable_path
             .as_deref()
             .and_then(|p| p.file_name())
@@ -95,7 +100,9 @@ impl ProcessEnumerator for Win32ProcessEnumerator {
             architecture,
             session_id: query_session_id(pid),
             creation_time,
+            integrity_level,
             accessible: true,
+            injectable,
         }))
     }
 
@@ -174,16 +181,20 @@ fn build_process_info(entry: &PROCESSENTRY32W, path_buf: &mut Vec<u16>) -> Proce
         architecture: details.architecture,
         session_id,
         creation_time: details.creation_time,
+        integrity_level: details.integrity_level,
         accessible: details.accessible,
+        injectable: details.injectable,
     }
 }
 
 #[derive(Default)]
 struct LimitedDetails {
     accessible: bool,
+    injectable: bool,
     architecture: Option<Architecture>,
     executable_path: Option<PathBuf>,
     creation_time: Option<u64>,
+    integrity_level: Option<IntegrityLevel>,
 }
 
 fn inspect_limited_details(pid: ProcessId, path_buf: &mut Vec<u16>) -> LimitedDetails {
@@ -201,8 +212,10 @@ fn inspect_limited_details(pid: ProcessId, path_buf: &mut Vec<u16>) -> LimitedDe
 
     LimitedDetails {
         accessible: true,
+        injectable: probe_injectable(pid),
         architecture: detect_process_architecture(pid, &handle).ok(),
         executable_path: query_image_path(&handle, path_buf),
         creation_time: query_process_creation_time(pid, &handle).ok(),
+        integrity_level: query_process_integrity(&handle),
     }
 }

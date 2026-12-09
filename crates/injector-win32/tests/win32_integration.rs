@@ -1,17 +1,20 @@
 #![forbid(unsafe_code)]
 
 use std::path::Path;
+use std::time::Duration;
 
 use injector_domain::error::DomainError;
-use injector_domain::model::pe::PeFormat;
+use injector_domain::model::pe::{DependencyStatus, PeFormat};
 use injector_domain::model::process::{Architecture, ProcessAccess, ProcessId};
 use injector_domain::ports::enumerator::ProcessEnumerator;
 use injector_domain::ports::handle::ProcessOpener;
+use injector_domain::ports::module_inspector::ModuleEjector;
 use injector_domain::ports::pe_inspector::PeInspector;
 use injector_win32::pe::inspector::Win32PeInspector;
 use injector_win32::privilege::query_current_privilege_level;
 use injector_win32::process::enumerator::Win32ProcessEnumerator;
 use injector_win32::process::handle::Win32ProcessOpener;
+use injector_win32::strategy::eject::Win32ModuleEjector;
 
 #[test]
 fn enumerates_processes_and_finds_current_process() -> Result<(), DomainError> {
@@ -84,6 +87,15 @@ fn inspects_real_windows_kernel32_and_current_exe() -> Result<(), Box<dyn std::e
     assert!(!k32_meta.is_dotnet);
     assert!(k32_meta.file_size > 0);
     assert!(k32_meta.section_count > 0);
+    assert!(k32_meta.sha256.as_deref().is_some_and(|h| h.len() == 64));
+    assert_ne!(k32_meta.dependencies.len(), 0);
+    assert!(
+        k32_meta
+            .dependencies
+            .iter()
+            .any(|d| d.status == DependencyStatus::ApiSet
+                || d.name.eq_ignore_ascii_case("ntdll.dll"))
+    );
 
     let current_exe = std::env::current_exe()?;
     let exe_meta = inspector.inspect(&current_exe)?;
@@ -120,4 +132,32 @@ fn query_privilege_level_is_idempotent_read_only_query() -> Result<(), DomainErr
     let second = query_current_privilege_level()?;
     assert_eq!(first, second);
     Ok(())
+}
+
+#[test]
+fn integrity_level_and_injectability_detected_on_current_process() -> Result<(), DomainError> {
+    let current_pid = ProcessId::from_raw(std::process::id());
+    let info = Win32ProcessEnumerator
+        .find_by_pid(current_pid)?
+        .ok_or(DomainError::ProcessNotFound { pid: current_pid })?;
+    assert!(info.injectable);
+    assert!(info.integrity_level.is_some());
+    Ok(())
+}
+
+#[test]
+fn ejector_blocks_critical_system_modules_before_opening_process() {
+    let ejector = Win32ModuleEjector::default();
+    let other_pid = ProcessId::from_raw(std::process::id().saturating_add(99));
+    for critical in ["ntdll.dll", "KERNEL32.DLL", "notepad.exe"] {
+        let res = ejector.eject(
+            &Win32ProcessOpener,
+            other_pid,
+            0x7FFA_1000_0000,
+            critical,
+            None,
+            Duration::from_secs(2),
+        );
+        assert!(matches!(res, Err(DomainError::InvalidTargetProcess { .. })));
+    }
 }

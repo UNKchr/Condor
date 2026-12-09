@@ -11,6 +11,7 @@ use injector_domain::model::pe::PeValidationError;
 use injector_domain::model::process::Architecture;
 use injector_domain::model::progress::{InjectionEvent, InjectionStage};
 use injector_domain::ports::enumerator::ProcessEnumerator;
+use injector_domain::ports::module_inspector::{ModuleEjector, ModuleInspector};
 use injector_domain::ports::pe_inspector::PeInspector;
 use injector_domain::ports::strategy::{InjectionStrategy, NoopProgressSink, ProgressSink};
 use injector_domain::validation::validate_injection_request;
@@ -18,7 +19,9 @@ use injector_win32::pe::inspector::Win32PeInspector;
 use injector_win32::process::enumerator::Win32ProcessEnumerator;
 use injector_win32::process::handle::Win32ProcessOpener;
 use injector_win32::raii::event::NamedEvent;
+use injector_win32::strategy::eject::Win32ModuleEjector;
 use injector_win32::strategy::load_library::LoadLibraryWStrategy;
+use injector_win32::strategy::module_check::Win32ModuleInspector;
 use injector_win32::utf16::normalize_windows_path;
 
 struct RecordingSink(Vec<InjectionStage>);
@@ -132,5 +135,60 @@ fn e2e_returns_clean_error_when_target_already_exited() -> Result<(), Box<dyn st
             | DomainError::OsError { .. }
             | DomainError::AccessDenied { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn e2e_injects_lists_loaded_modules_and_ejects_via_free_library()
+-> Result<(), Box<dyn std::error::Error>> {
+    let artifacts = ensure_e2e_artifacts()?;
+    let target_guard = TestTargetGuard::spawn(&artifacts.target_exe)?;
+    let target_pid = target_guard.pid();
+
+    let target_info = Win32ProcessEnumerator
+        .find_by_pid(target_pid)?
+        .ok_or(DomainError::ProcessNotFound { pid: target_pid })?;
+    let canonical_dll = normalize_windows_path(&artifacts.payload_dll)?;
+    let pe_meta = Win32PeInspector.inspect(&canonical_dll)?;
+    let event = NamedEvent::create_manual_reset(&format!(r"Local\CondorTestPayload_{target_pid}"))?;
+
+    let req = InjectionRequest::new(
+        target_pid,
+        canonical_dll.clone(),
+        InjectionMethod::LoadLibraryW,
+    );
+    let validated =
+        validate_injection_request(host_ctx(), &req, &target_info, &pe_meta, canonical_dll)?;
+    let mut sink = NoopProgressSink;
+    let outcome =
+        LoadLibraryWStrategy::default().inject(&Win32ProcessOpener, &validated, &mut sink)?;
+    assert!(event.wait(Duration::from_secs(3))?);
+
+    let ModuleVerification::Verified { base_address } = outcome.verification else {
+        return Err(String::from("expected verified 64-bit base address").into());
+    };
+
+    let modules_before = Win32ModuleInspector.list_modules(target_pid)?;
+    let injected = modules_before
+        .iter()
+        .find(|m| m.base_address == base_address)
+        .ok_or("injected test_payload.dll missing from list_modules")?;
+    assert!(!injected.is_system_critical);
+    assert!(injected.image_size > 0);
+    assert!(modules_before.iter().any(|m| m.is_system_critical));
+
+    let eject_outcome = Win32ModuleEjector::default().eject(
+        &Win32ProcessOpener,
+        target_pid,
+        base_address,
+        &injected.name,
+        target_info.creation_time,
+        Duration::from_secs(5),
+    )?;
+    assert!(eject_outcome.unloaded);
+
+    let modules_after = Win32ModuleInspector.list_modules(target_pid)?;
+    assert!(modules_after.iter().all(|m| m.base_address != base_address));
+    assert!(target_guard.stop_cleanly()?);
     Ok(())
 }

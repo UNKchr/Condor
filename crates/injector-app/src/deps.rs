@@ -2,10 +2,12 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use injector_domain::error::DomainError;
 use injector_domain::ports::enumerator::ProcessEnumerator;
 use injector_domain::ports::handle::ProcessOpener;
+use injector_domain::ports::module_inspector::{ModuleEjector, ModuleInspector};
 use injector_domain::ports::pe_inspector::PeInspector;
 use injector_domain::ports::strategy::InjectionStrategy;
 use injector_domain::validation::ValidationContext;
@@ -54,6 +56,10 @@ pub struct ServiceDependencies {
     pub pe_inspector: Box<dyn PeInspector>,
     /// Path canonicalizer.
     pub path_resolver: Box<dyn PathResolver>,
+    /// Loaded-module inspector for target processes.
+    pub module_inspector: Arc<dyn ModuleInspector>,
+    /// Remote DLL ejector (`FreeLibrary`).
+    pub module_ejector: Box<dyn ModuleEjector>,
     /// Available injection strategies indexed by `InjectionMethod`.
     pub strategies: Vec<Box<dyn InjectionStrategy>>,
     /// Host injector architecture and PID validation context.

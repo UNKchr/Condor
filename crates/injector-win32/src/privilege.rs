@@ -15,10 +15,13 @@ use windows::Win32::Security::{
     TOKEN_PRIVILEGES, TOKEN_QUERY, TokenElevation, TokenPrivileges,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{PCWSTR, w};
 
 use crate::error::{last_win32_error, map_os_error};
 use crate::raii::handle::SafeHandle;
+use crate::utf16::encode_utf16_os_string;
 
 /// Pure read-only query of whether the current process token is elevated and whether
 /// `SeDebugPrivilege` is currently enabled (never mutates token privileges).
@@ -71,6 +74,42 @@ pub fn try_enable_se_debug_privilege() -> bool {
     };
 
     adjusted.is_ok() && last_win32_error() != ERROR_NOT_ALL_ASSIGNED
+}
+
+/// Relaunches the current executable with the `"runas"` UAC elevation verb.
+///
+/// # Errors
+///
+/// Returns [`DomainError::Io`] if the executable path cannot be resolved, or
+/// [`DomainError::OsError`] if `ShellExecuteW` fails or the user cancels UAC.
+pub fn relaunch_elevated() -> Result<(), DomainError> {
+    let exe_path = std::env::current_exe().map_err(|err| DomainError::Io {
+        path: std::path::PathBuf::new(),
+        message: err.to_string(),
+    })?;
+    let wide_exe = encode_utf16_os_string(exe_path.as_os_str(), "ShellExecuteW(runas)")?;
+    // SAFETY: `w!("runas")` and `wide_exe` are valid NUL-terminated UTF-16 buffers for the
+    // duration of `ShellExecuteW`.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(wide_exe.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result.0 as isize) > 32 {
+        Ok(())
+    } else {
+        let code = last_win32_error().0;
+        Err(DomainError::OsError {
+            operation: "ShellExecuteW(runas)",
+            code,
+            message: format!("UAC elevation failed or was cancelled (code {code:#010x})"),
+        })
+    }
 }
 
 fn lookup_se_debug_luid() -> Option<LUID> {

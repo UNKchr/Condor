@@ -11,6 +11,8 @@ gpui_kit::actions!(
         ClearLogs,
         FocusFilter,
         ToggleTheme,
+        SelectPrevProcess,
+        SelectNextProcess,
     ]
 );
 
@@ -24,5 +26,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-l", ClearLogs, Some("CondorWorkspace")),
         KeyBinding::new("ctrl-f", FocusFilter, Some("CondorWorkspace")),
         KeyBinding::new("ctrl-shift-t", ToggleTheme, Some("CondorWorkspace")),
+        KeyBinding::new("up", SelectPrevProcess, Some("CondorWorkspace")),
+        KeyBinding::new("down", SelectNextProcess, Some("CondorWorkspace")),
     ]);
 }

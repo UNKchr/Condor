@@ -106,6 +106,52 @@ pub enum PrivilegeLevel {
     Elevated { se_debug_enabled: bool },
 }
 
+/// Windows Mandatory Integrity Control (MIC) level of a process token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IntegrityLevel {
+    /// Untrusted (`RID < 0x1000`).
+    Untrusted,
+    /// Low integrity sandbox (`0x1000..0x2000`, e.g. browser renderers / `AppContainer`).
+    Low,
+    /// Medium integrity standard user (`0x2000..0x3000`).
+    Medium,
+    /// High integrity elevated administrator (`0x3000..0x4000`).
+    High,
+    /// System integrity (`0x4000..0x5000`).
+    System,
+    /// Protected Process / PPL (`>= 0x5000`).
+    Protected,
+}
+
+impl IntegrityLevel {
+    /// Classifies a Windows integrity RID (`SECURITY_MANDATORY_*_RID`) into [`IntegrityLevel`].
+    #[must_use]
+    pub const fn from_rid(rid: u32) -> Self {
+        match rid {
+            0..=0x0FFF => Self::Untrusted,
+            0x1000..=0x1FFF => Self::Low,
+            0x2000..=0x2FFF => Self::Medium,
+            0x3000..=0x3FFF => Self::High,
+            0x4000..=0x4FFF => Self::System,
+            _ => Self::Protected,
+        }
+    }
+}
+
+impl fmt::Display for IntegrityLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Untrusted => "Untrusted",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::System => "System",
+            Self::Protected => "Protected",
+        };
+        f.write_str(label)
+    }
+}
+
 /// Snapshot metadata for a running OS process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfo {
@@ -123,8 +169,13 @@ pub struct ProcessInfo {
     pub session_id: Option<u32>,
     /// Process creation timestamp (100ns FILETIME ticks since 1601) used to detect PID reuse.
     pub creation_time: Option<u64>,
+    /// Windows integrity level of the process token, when queryable.
+    pub integrity_level: Option<IntegrityLevel>,
     /// Whether the current injector token could open the process with limited query rights.
     pub accessible: bool,
+    /// Whether the current injector token can open the process with injection rights
+    /// (`PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_CREATE_THREAD`).
+    pub injectable: bool,
 }
 
 /// Bitmask of abstract process access rights requested by a strategy.

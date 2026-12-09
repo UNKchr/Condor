@@ -3695,6 +3695,7 @@ name = "injector-win32"
 version = "0.1.0"
 dependencies = [
  "injector-domain",
+ "sha2 0.10.9",
  "tracing",
  "windows 0.101.0",
 ]

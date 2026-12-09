@@ -3,6 +3,8 @@
 use injector_domain::model::pe::{PeFormat, PeValidationError};
 use injector_domain::model::process::Architecture;
 
+use crate::pe::imports::SectionMapping;
+
 pub(super) const DOS_HEADER_SIZE: usize = 64;
 pub(super) const DOS_MAGIC: u16 = 0x5A4D;
 pub(super) const NT_SIGNATURE: u32 = 0x0000_4550;
@@ -15,6 +17,7 @@ pub(super) const PE32_PLUS_MAGIC: u16 = 0x020B;
 pub(super) const PE32_MIN_OPT_SIZE: usize = 96;
 pub(super) const PE32_PLUS_MIN_OPT_SIZE: usize = 112;
 pub(super) const MAX_DATA_DIRECTORIES: u32 = 16;
+pub(super) const IMPORT_DIRECTORY_INDEX: usize = 1;
 pub(super) const CLR_DIRECTORY_INDEX: usize = 14;
 pub(super) const DATA_DIRECTORY_ENTRY_SIZE: usize = 8;
 
@@ -139,7 +142,7 @@ pub(super) fn validate_section_table(
     table_offset: usize,
     section_count: u16,
     file_size: u64,
-) -> Result<(), PeValidationError> {
+) -> Result<Vec<SectionMapping>, PeValidationError> {
     let table_len = usize::from(section_count)
         .checked_mul(SECTION_HEADER_SIZE)
         .ok_or(PeValidationError::TruncatedHeader {
@@ -157,8 +160,11 @@ pub(super) fn validate_section_table(
         });
     }
 
+    let mut sections = Vec::with_capacity(usize::from(section_count));
     for idx in 0..usize::from(section_count) {
         let entry = table_offset + idx * SECTION_HEADER_SIZE;
+        let virtual_size = read_u32(nt_bytes, entry + 8, "section VirtualSize")?;
+        let virtual_address = read_u32(nt_bytes, entry + 12, "section VirtualAddress")?;
         let raw_size = read_u32(nt_bytes, entry + 16, "section SizeOfRawData")?;
         let raw_ptr = read_u32(nt_bytes, entry + 20, "section PointerToRawData")?;
         if raw_size > 0 {
@@ -174,35 +180,36 @@ pub(super) fn validate_section_table(
                 });
             }
         }
+        sections.push(SectionMapping {
+            virtual_address,
+            virtual_size,
+            raw_ptr,
+            raw_size,
+        });
     }
-    Ok(())
+    Ok(sections)
 }
 
-pub(super) fn has_clr_descriptor(
+pub(super) fn read_data_directory(
     bytes: &[u8],
     opt_offset: usize,
     opt_size: usize,
     data_dir_offset: usize,
     num_rva: u32,
-) -> bool {
-    let Ok(count) = usize::try_from(num_rva) else {
-        return false;
-    };
-    if count <= CLR_DIRECTORY_INDEX {
-        return false;
+    dir_index: usize,
+) -> Option<(u32, u32)> {
+    let count = usize::try_from(num_rva).ok()?;
+    if count <= dir_index {
+        return None;
     }
 
-    let rel_clr = data_dir_offset + CLR_DIRECTORY_INDEX * DATA_DIRECTORY_ENTRY_SIZE;
-    if rel_clr + DATA_DIRECTORY_ENTRY_SIZE > opt_size {
-        return false;
+    let rel = data_dir_offset + dir_index * DATA_DIRECTORY_ENTRY_SIZE;
+    if rel + DATA_DIRECTORY_ENTRY_SIZE > opt_size {
+        return None;
     }
 
-    let abs_clr = opt_offset + rel_clr;
-    let Ok(rva) = read_u32(bytes, abs_clr, "CLR RVA") else {
-        return false;
-    };
-    let Ok(size) = read_u32(bytes, abs_clr + 4, "CLR Size") else {
-        return false;
-    };
-    rva != 0 && size != 0
+    let abs = opt_offset + rel;
+    let rva = read_u32(bytes, abs, "DataDirectory RVA").ok()?;
+    let size = read_u32(bytes, abs + 4, "DataDirectory Size").ok()?;
+    (rva != 0 && size != 0).then_some((rva, size))
 }

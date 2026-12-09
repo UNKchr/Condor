@@ -8,6 +8,7 @@ pub mod command;
 pub mod deps;
 pub mod event;
 pub mod history;
+mod modules;
 mod pipeline;
 pub mod service;
 pub mod worker;

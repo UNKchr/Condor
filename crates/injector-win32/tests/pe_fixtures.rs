@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use injector_domain::error::DomainError;
-use injector_domain::model::pe::{PeFormat, PeSubsystem, PeValidationError};
+use injector_domain::model::pe::{DependencyStatus, PeFormat, PeSubsystem, PeValidationError};
 use injector_domain::model::process::Architecture;
 use injector_domain::validation::validate_pe_is_dll;
 use injector_win32::pe::parser::parse_pe_bytes;
@@ -191,4 +191,59 @@ fn rejects_conflicting_and_truncated_optional_headers() {
         parse_pe_bytes(Path::new("trunc.dll"), &valid[..0x80 + 30]),
         Err(PeValidationError::TruncatedHeader { .. })
     ));
+}
+
+#[test]
+fn parses_synthetic_import_table_and_clr_il_only_flags() -> Result<(), PeValidationError> {
+    let mut bytes = build_synthetic_pe(&SyntheticPeSpec {
+        machine: 0x8664,
+        opt_magic: 0x020B,
+        is_dll: true,
+        with_clr: true,
+        subsystem: 3,
+    });
+    let rdata_raw: usize = bytes.len();
+    let rdata_rva: u32 = 0x2000;
+    let rdata_size: u32 = 0x400;
+    bytes.resize(rdata_raw + rdata_size as usize, 0);
+
+    // Point DataDirectory[1] (Import Table) to RVA 0x2100.
+    let opt = 0x80 + 4 + 20;
+    let imp_dir = opt + 112 + 8;
+    bytes[imp_dir..imp_dir + 4].copy_from_slice(&0x2100_u32.to_le_bytes());
+    bytes[imp_dir + 4..imp_dir + 8].copy_from_slice(&0x80_u32.to_le_bytes());
+
+    // Populate first COFF section header (.rdata) covering RVA 0x2000..0x2400 -> raw rdata_raw.
+    let sec0 = opt + 240;
+    bytes[sec0 + 8..sec0 + 12].copy_from_slice(&rdata_size.to_le_bytes());
+    bytes[sec0 + 12..sec0 + 16].copy_from_slice(&rdata_rva.to_le_bytes());
+    bytes[sec0 + 16..sec0 + 20].copy_from_slice(&rdata_size.to_le_bytes());
+    let raw_u32 = u32::try_from(rdata_raw).unwrap_or(0);
+    bytes[sec0 + 20..sec0 + 24].copy_from_slice(&raw_u32.to_le_bytes());
+
+    // Write CLR header at RVA 0x2008 with COMIMAGE_FLAGS_ILONLY (0x1) at +16.
+    bytes[rdata_raw + 0x08 + 16..rdata_raw + 0x08 + 20].copy_from_slice(&1_u32.to_le_bytes());
+
+    // Write 3 import descriptors at RVA 0x2100 with names at 0x2200, 0x2240, 0x2280.
+    let names: &[(u32, &[u8])] = &[
+        (0x2200, b"api-ms-win-core-synch-l1-2-0.dll\0"),
+        (0x2240, b"kernel32.dll\0"),
+        (0x2280, b"nonexistent_condor_dep_99999.dll\0"),
+    ];
+    for (idx, (name_rva, raw_name)) in names.iter().enumerate() {
+        let desc = rdata_raw + 0x100 + idx * 20;
+        bytes[desc + 12..desc + 16].copy_from_slice(&name_rva.to_le_bytes());
+        let name_off = rdata_raw + usize::try_from(*name_rva - rdata_rva).unwrap_or(0);
+        bytes[name_off..name_off + raw_name.len()].copy_from_slice(raw_name);
+    }
+
+    let meta = parse_pe_bytes(Path::new("synthetic_imports.dll"), &bytes)?;
+    assert!(meta.is_dotnet);
+    assert!(meta.is_dotnet_il_only);
+    assert_eq!(meta.dependencies.len(), 3);
+    assert_eq!(meta.dependencies[0].status, DependencyStatus::ApiSet);
+    assert_eq!(meta.dependencies[1].status, DependencyStatus::Available);
+    assert_eq!(meta.dependencies[2].status, DependencyStatus::Missing);
+    assert_eq!(meta.missing_dependency_count(), 1);
+    Ok(())
 }

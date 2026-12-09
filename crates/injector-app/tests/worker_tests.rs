@@ -22,6 +22,7 @@ use injector_domain::model::process::{
 use injector_domain::model::progress::{InjectionEvent, InjectionStage};
 use injector_domain::ports::enumerator::ProcessEnumerator;
 use injector_domain::ports::handle::{ProcessHandle, ProcessOpener};
+use injector_domain::ports::module_inspector::{NoopModuleEjector, NoopModuleInspector};
 use injector_domain::ports::pe_inspector::PeInspector;
 use injector_domain::ports::strategy::{InjectionStrategy, ProgressSink};
 use injector_domain::validation::ValidationContext;
@@ -38,7 +39,9 @@ impl ProcessEnumerator for WorkerMockEnumerator {
             architecture: Some(Architecture::X64),
             session_id: Some(1),
             creation_time: None,
+            integrity_level: None,
             accessible: true,
+            injectable: true,
         }])
     }
 
@@ -70,10 +73,13 @@ impl PeInspector for WorkerMockInspector {
             format: PeFormat::Pe32Plus,
             is_dll: true,
             is_dotnet: false,
+            is_dotnet_il_only: false,
             subsystem: PeSubsystem::WindowsCui,
             entry_point_rva: 0x1000,
             image_size: 0x4000,
             section_count: 3,
+            dependencies: Vec::new(),
+            sha256: None,
         })
     }
 }
@@ -129,6 +135,8 @@ fn build_mock_service() -> InjectionService {
         opener: Box::new(WorkerMockOpener),
         pe_inspector: Box::new(WorkerMockInspector),
         path_resolver: Box::new(WorkerMockResolver),
+        module_inspector: Arc::new(NoopModuleInspector),
+        module_ejector: Box::new(NoopModuleEjector),
         strategies: vec![Box::new(WorkerMockStrategy)],
         validation_ctx: ValidationContext {
             injector_arch: Architecture::X64,
@@ -200,7 +208,9 @@ impl ProcessEnumerator for SlowCountingEnumerator {
             architecture: Some(Architecture::X64),
             session_id: Some(1),
             creation_time: None,
+            integrity_level: None,
             accessible: true,
+            injectable: true,
         }])
     }
 
@@ -220,6 +230,8 @@ fn worker_coalesces_consecutive_refresh_bursts_without_dropping_followup_command
         opener: Box::new(WorkerMockOpener),
         pe_inspector: Box::new(WorkerMockInspector),
         path_resolver: Box::new(WorkerMockResolver),
+        module_inspector: Arc::new(NoopModuleInspector),
+        module_ejector: Box::new(NoopModuleEjector),
         strategies: vec![Box::new(WorkerMockStrategy)],
         validation_ctx: ValidationContext {
             injector_arch: Architecture::X64,

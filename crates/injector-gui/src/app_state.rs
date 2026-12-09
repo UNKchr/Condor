@@ -2,19 +2,24 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui_kit::{Context, Task};
 use injector_app::command::AppCommand;
 use injector_app::event::{LogEntry, LogLevel};
+use injector_app::history::InjectionRecord;
 use injector_app::service::InjectionService;
 use injector_app::worker::AppWorkerHandle;
 use injector_domain::error::DomainError;
-use injector_domain::model::injection::{InjectionMethod, InjectionOutcome, InjectionRequest};
+use injector_domain::model::injection::{
+    DEFAULT_INJECTION_TIMEOUT, InjectionMethod, InjectionOutcome, InjectionRequest, LoadedModule,
+};
 use injector_domain::model::pe::PeMetadata;
 use injector_domain::model::process::{PrivilegeLevel, ProcessId, ProcessInfo};
 use injector_domain::model::progress::OperationState;
 
 use crate::backend::WorkerBridge;
+use crate::state_types::{BottomTab, LogFilter, ModulesLoadState, TargetSelection};
 
 /// Root reactive UI state synchronized asynchronously from `injector-app`.
 #[derive(Debug)]
@@ -27,9 +32,10 @@ pub struct AppState {
     pub(crate) filter_query: String,
     pub(crate) only_compatible_arch: bool,
     pub(crate) refresh_in_flight: bool,
-    pub(crate) selected_pid: Option<ProcessId>,
+    pub(crate) selected_target: TargetSelection,
     pub(crate) dll_path_text: String,
     pub(crate) inspect_generation: u64,
+    pub(crate) selected_timeout: Duration,
     pub(crate) injection_dispatch_pending: bool,
     pub(crate) inspected_pe: Option<PeMetadata>,
     pub(crate) operation_state: OperationState,
@@ -37,6 +43,12 @@ pub struct AppState {
     pub(crate) last_error: Option<DomainError>,
     pub(crate) logs: VecDeque<LogEntry>,
     pub(crate) log_revision: u64,
+    pub(crate) log_filter: LogFilter,
+    pub(crate) active_tab: BottomTab,
+    pub(crate) loaded_modules: Vec<LoadedModule>,
+    pub(crate) modules_generation: u64,
+    pub(crate) modules_state: ModulesLoadState,
+    pub(crate) history: Vec<InjectionRecord>,
 }
 
 impl AppState {
@@ -77,9 +89,10 @@ impl AppState {
             filter_query: String::new(),
             only_compatible_arch: false,
             refresh_in_flight: false,
-            selected_pid: None,
+            selected_target: TargetSelection::None,
             dll_path_text: String::new(),
             inspect_generation: 0,
+            selected_timeout: DEFAULT_INJECTION_TIMEOUT,
             injection_dispatch_pending: false,
             inspected_pe: None,
             operation_state: OperationState::Idle,
@@ -87,6 +100,12 @@ impl AppState {
             last_error: None,
             logs: VecDeque::with_capacity(64),
             log_revision: 0,
+            log_filter: LogFilter::All,
+            active_tab: BottomTab::Console,
+            loaded_modules: Vec::new(),
+            modules_generation: 0,
+            modules_state: ModulesLoadState::Idle,
+            history: Vec::new(),
         };
         state.dispatch(AppCommand::QueryPrivilegeLevel);
         state.refresh_in_flight = state.dispatch(AppCommand::RefreshProcesses);
@@ -119,14 +138,17 @@ impl AppState {
         cx.notify();
     }
 
-    /// Selects a target process by PID.
+    /// Selects a target process by PID and asynchronously loads its modules if accessible.
     pub fn select_process(&mut self, pid: ProcessId, cx: &mut Context<Self>) {
-        self.selected_pid = Some(pid);
+        let changed = self.selected_target.pid() != Some(pid);
+        self.selected_target = TargetSelection::Active(pid);
+        if changed {
+            self.request_modules_for(pid);
+        }
         cx.notify();
     }
 
-    /// Synchronizes live text edits from the DLL input without hammering disk on every keystroke,
-    /// invalidating any stale in-flight PE inspection via monotonic `inspect_generation`.
+    /// Synchronizes live text edits from the DLL input, invalidating stale in-flight inspections.
     pub fn update_dll_path_draft(&mut self, draft: String, cx: &mut Context<Self>) {
         if self.dll_path_text == draft {
             return;
@@ -151,12 +173,12 @@ impl AppState {
         cx.notify();
     }
 
-    /// Triggers DLL injection if a target process and DLL path are selected and idle.
+    /// Triggers DLL injection with the configured timeout if ready and idle.
     pub fn trigger_inject(&mut self, cx: &mut Context<Self>) {
         if self.injection_dispatch_pending || self.operation_state.is_busy() {
             return;
         }
-        let Some(pid) = self.selected_pid else {
+        let Some(pid) = self.selected_target.pid() else {
             self.push_local_log(LogLevel::Warn, "Select a target process before injecting.");
             cx.notify();
             return;
@@ -170,22 +192,24 @@ impl AppState {
 
         self.last_error = None;
         self.injection_dispatch_pending = true;
-        let request =
+        let mut request =
             InjectionRequest::new(pid, PathBuf::from(trimmed), InjectionMethod::LoadLibraryW);
+        request.timeout = self.selected_timeout;
         if !self.dispatch(AppCommand::Inject(request)) {
             self.injection_dispatch_pending = false;
         }
         cx.notify();
     }
 
-    /// Clears the UI event log console.
+    /// Clears the UI event console and synchronizes with `InjectionService`'s ring buffer.
     pub fn clear_logs(&mut self, cx: &mut Context<Self>) {
         self.logs.clear();
         self.log_revision = self.log_revision.wrapping_add(1);
+        let _ = self.dispatch(AppCommand::ClearLogs);
         cx.notify();
     }
 
-    fn dispatch(&mut self, command: AppCommand) -> bool {
+    pub(crate) fn dispatch(&mut self, command: AppCommand) -> bool {
         if let Err(err) = self.bridge.send(command) {
             self.last_error = Some(err.clone());
             self.push_local_log(LogLevel::Error, format!("Worker dispatch failed: {err}"));

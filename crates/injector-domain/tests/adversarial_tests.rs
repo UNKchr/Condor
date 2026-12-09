@@ -28,7 +28,9 @@ fn sample_process(pid: u32, accessible: bool, arch: Option<Architecture>) -> Pro
         architecture: arch,
         session_id: Some(1),
         creation_time: None,
+        integrity_level: None,
         accessible,
+        injectable: accessible,
     }
 }
 
@@ -44,10 +46,13 @@ fn sample_pe(path: &str, arch: Architecture, is_dll: bool) -> PeMetadata {
         },
         is_dll,
         is_dotnet: false,
+        is_dotnet_il_only: false,
         subsystem: PeSubsystem::WindowsCui,
         entry_point_rva: 0x1000,
         image_size: 0x4000,
         section_count: 4,
+        dependencies: Vec::new(),
+        sha256: None,
     }
 }
 

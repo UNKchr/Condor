@@ -11,9 +11,11 @@ use crate::command::AppCommand;
 pub use crate::deps::{PathResolver, ServiceDependencies, StdPathResolver};
 use crate::event::{AppEvent, LogEntry, LogLevel};
 use crate::history::EventHistory;
+use crate::modules::{
+    handle_eject_module, handle_list_modules, handle_query_privilege, handle_refresh_processes,
+};
 use crate::pipeline::{
     format_inspection_summary, format_outcome_summary, run_dll_inspection, run_injection_pipeline,
-    sort_processes,
 };
 
 /// Stateful application service executing commands and emitting structured [`AppEvent`]s.
@@ -56,43 +58,37 @@ impl InjectionService {
         emit: &mut (impl FnMut(AppEvent) + Send),
     ) -> bool {
         match command {
-            AppCommand::RefreshProcesses => self.refresh_processes(emit),
-            AppCommand::QueryPrivilegeLevel => self.query_privilege_level(emit),
+            AppCommand::RefreshProcesses => {
+                handle_refresh_processes(&self.deps, &mut self.history, emit);
+            }
+            AppCommand::QueryPrivilegeLevel => {
+                handle_query_privilege(&self.deps, &mut self.history, emit);
+            }
             AppCommand::InspectDll { request_id, path } => {
                 self.inspect_dll(request_id, &path, emit);
             }
+            AppCommand::ListModules { request_id, pid } => {
+                handle_list_modules(&self.deps, &mut self.history, request_id, pid, emit);
+            }
+            AppCommand::EjectModule {
+                pid,
+                base_address,
+                module_name,
+                timeout,
+            } => handle_eject_module(
+                &self.deps,
+                &mut self.history,
+                pid,
+                base_address,
+                &module_name,
+                timeout,
+                emit,
+            ),
             AppCommand::Inject(request) => self.execute_injection(&request, emit),
+            AppCommand::ClearLogs => self.history.clear_logs(),
             AppCommand::Shutdown => return false,
         }
         true
-    }
-
-    fn refresh_processes(&mut self, emit: &mut impl FnMut(AppEvent)) {
-        match self.deps.enumerator.list_processes() {
-            Ok(mut processes) => {
-                sort_processes(&mut processes);
-                let count = processes.len();
-                tracing::debug!(count, "Refreshed OS process snapshot");
-                emit(AppEvent::ProcessesUpdated(processes));
-                self.record_log(
-                    LogLevel::Info,
-                    None,
-                    format!("Enumerated {count} running processes"),
-                    emit,
-                );
-            }
-            Err(error) => self.emit_failure("refresh_processes", None, error, emit),
-        }
-    }
-
-    fn query_privilege_level(&mut self, emit: &mut impl FnMut(AppEvent)) {
-        match self.deps.enumerator.current_privilege_level() {
-            Ok(level) => {
-                tracing::info!(?level, "Detected injector privilege level");
-                emit(AppEvent::PrivilegeLevelUpdated(level));
-            }
-            Err(error) => self.emit_failure("query_privilege_level", None, error, emit),
-        }
     }
 
     fn inspect_dll(&mut self, request_id: u64, path: &Path, emit: &mut impl FnMut(AppEvent)) {
@@ -128,9 +124,8 @@ impl InjectionService {
             self.record_failed_injection(request, error, emit);
             return;
         }
-        let pid = request.target_pid;
         let start = OperationState::Injecting {
-            pid,
+            pid: request.target_pid,
             stage: InjectionStage::Validating,
         };
         if let Err(error) = self.transition(start, emit) {
@@ -155,30 +150,33 @@ impl InjectionService {
         emit: &mut impl FnMut(AppEvent),
     ) {
         let pid = request.target_pid;
-        match result {
-            Ok(outcome) => match self.transition(OperationState::Succeeded { pid }, emit) {
-                Ok(()) => {
-                    let summary = format_outcome_summary(&outcome);
-                    tracing::info!(pid = %pid, method = %outcome.method, "{summary}");
-                    self.history.record_attempt(
-                        pid,
-                        outcome.dll_path.clone(),
-                        outcome.method,
-                        true,
-                        summary.clone(),
-                    );
-                    emit(AppEvent::InjectionSucceeded(outcome));
-                    self.record_log(
-                        LogLevel::Success,
-                        Some(InjectionStage::Completed),
-                        summary,
-                        emit,
-                    );
-                }
-                Err(err) => self.record_failed_injection(request, err, emit),
-            },
-            Err(error) => self.record_failed_injection(request, error, emit),
+        let Ok(outcome) = result else {
+            if let Err(error) = result {
+                self.record_failed_injection(request, error, emit);
+            }
+            return;
+        };
+        if let Err(err) = self.transition(OperationState::Succeeded { pid }, emit) {
+            self.record_failed_injection(request, err, emit);
+            return;
         }
+        let summary = format_outcome_summary(&outcome);
+        tracing::info!(%pid, method = %outcome.method, "{summary}");
+        self.history.record_attempt(
+            pid,
+            outcome.dll_path.clone(),
+            outcome.method,
+            true,
+            summary.clone(),
+        );
+        self.emit_history(emit);
+        emit(AppEvent::InjectionSucceeded(outcome));
+        self.record_log(
+            LogLevel::Success,
+            Some(InjectionStage::Completed),
+            summary,
+            emit,
+        );
     }
 
     fn record_failed_injection(
@@ -194,8 +192,15 @@ impl InjectionService {
             false,
             error.to_string(),
         );
+        self.emit_history(emit);
         let _ = self.transition(OperationState::Failed, emit);
         self.emit_failure("inject", None, error, emit);
+    }
+
+    fn emit_history(&self, emit: &mut impl FnMut(AppEvent)) {
+        emit(AppEvent::HistoryUpdated(
+            self.history.records().iter().cloned().collect(),
+        ));
     }
 
     fn transition(

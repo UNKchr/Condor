@@ -70,6 +70,36 @@ impl fmt::Display for PeSubsystem {
     }
 }
 
+/// Availability status of a DLL imported by a PE payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DependencyStatus {
+    /// Located in the payload directory, Windows system directory, or `PATH`.
+    Available,
+    /// Virtual Windows API Set (`api-ms-win-*` / `ext-ms-win-*`) resolved by the OS loader.
+    ApiSet,
+    /// Not found in standard loader search locations (likely to cause `LoadLibraryW` failure).
+    Missing,
+}
+
+impl fmt::Display for DependencyStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Available => f.write_str("Available"),
+            Self::ApiSet => f.write_str("API Set"),
+            Self::Missing => f.write_str("Missing"),
+        }
+    }
+}
+
+/// Imported DLL dependency extracted from a PE image's Import Directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeDependency {
+    /// Imported DLL name (e.g. `KERNEL32.dll`, `VCRUNTIME140D.dll`).
+    pub name: String,
+    /// Heuristically resolved availability status on this machine.
+    pub status: DependencyStatus,
+}
+
 /// Extracted metadata from a validated PE image on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeMetadata {
@@ -85,6 +115,8 @@ pub struct PeMetadata {
     pub is_dll: bool,
     /// Whether the image contains a non-empty CLR/.NET runtime header directory.
     pub is_dotnet: bool,
+    /// Whether the CLR header sets `COMIMAGE_FLAGS_ILONLY` (`0x1`, pure managed IL assembly).
+    pub is_dotnet_il_only: bool,
     /// Image target subsystem.
     pub subsystem: PeSubsystem,
     /// Relative Virtual Address (RVA) of `DllMain` / entry point.
@@ -93,6 +125,21 @@ pub struct PeMetadata {
     pub image_size: u32,
     /// Number of COFF sections.
     pub section_count: u16,
+    /// Imported DLL dependencies extracted from the PE Import Table.
+    pub dependencies: Vec<PeDependency>,
+    /// Lowercase hex SHA-256 digest of the binary on disk, when computed.
+    pub sha256: Option<String>,
+}
+
+impl PeMetadata {
+    /// Returns the number of imported dependencies classified as [`DependencyStatus::Missing`].
+    #[must_use]
+    pub fn missing_dependency_count(&self) -> usize {
+        self.dependencies
+            .iter()
+            .filter(|dep| dep.status == DependencyStatus::Missing)
+            .count()
+    }
 }
 
 /// Errors encountered while parsing or validating a PE binary.

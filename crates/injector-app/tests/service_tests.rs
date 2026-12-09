@@ -21,6 +21,7 @@ use injector_domain::model::process::{
 use injector_domain::model::progress::{InjectionEvent, InjectionStage, OperationState};
 use injector_domain::ports::enumerator::ProcessEnumerator;
 use injector_domain::ports::handle::{ProcessHandle, ProcessOpener};
+use injector_domain::ports::module_inspector::{NoopModuleEjector, NoopModuleInspector};
 use injector_domain::ports::pe_inspector::PeInspector;
 use injector_domain::ports::strategy::{InjectionStrategy, ProgressSink};
 use injector_domain::validation::ValidationContext;
@@ -69,10 +70,13 @@ impl PeInspector for FakePeInspector {
             },
             is_dll: self.is_dll,
             is_dotnet: false,
+            is_dotnet_il_only: false,
             subsystem: PeSubsystem::WindowsCui,
             entry_point_rva: 0x1000,
             image_size: 0x4000,
             section_count: 4,
+            dependencies: Vec::new(),
+            sha256: None,
         })
     }
 }
@@ -132,7 +136,9 @@ fn make_service(dll_arch: Architecture, calls: Arc<AtomicUsize>) -> InjectionSer
             architecture: Some(Architecture::X64),
             session_id: Some(1),
             creation_time: None,
+            integrity_level: None,
             accessible: true,
+            injectable: true,
         },
         ProcessInfo {
             pid: ProcessId::from_raw(200),
@@ -142,7 +148,9 @@ fn make_service(dll_arch: Architecture, calls: Arc<AtomicUsize>) -> InjectionSer
             architecture: Some(Architecture::X64),
             session_id: Some(1),
             creation_time: None,
+            integrity_level: None,
             accessible: true,
+            injectable: true,
         },
     ];
 
@@ -154,6 +162,8 @@ fn make_service(dll_arch: Architecture, calls: Arc<AtomicUsize>) -> InjectionSer
             is_dll: true,
         }),
         path_resolver: Box::new(PassThroughResolver),
+        module_inspector: Arc::new(NoopModuleInspector),
+        module_ejector: Box::new(NoopModuleEjector),
         strategies: vec![Box::new(CountingStrategy { calls })],
         validation_ctx: ValidationContext {
             injector_arch: Architecture::X64,
@@ -284,4 +294,43 @@ fn history_ring_buffer_enforces_capacity_limits() {
     );
     history.clear_logs();
     assert!(history.logs().is_empty());
+}
+
+#[test]
+fn service_lists_modules_emits_history_and_clears_logs() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut service = make_service(Architecture::X64, calls);
+    let mut events = Vec::new();
+
+    service.handle_command(
+        AppCommand::ListModules {
+            request_id: 9,
+            pid: ProcessId::from_raw(200),
+        },
+        &mut |ev| events.push(ev),
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AppEvent::ModulesLoaded {
+            request_id: 9,
+            pid,
+            ..
+        } if *pid == ProcessId::from_raw(200)
+    )));
+
+    let req = InjectionRequest::new(
+        ProcessId::from_raw(200),
+        PathBuf::from(r"C:\Payloads\ok.dll"),
+        InjectionMethod::LoadLibraryW,
+    );
+    service.handle_command(AppCommand::Inject(req), &mut |ev| events.push(ev));
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, AppEvent::HistoryUpdated(recs) if recs.len() == 1))
+    );
+
+    assert!(!service.history().logs().is_empty());
+    service.handle_command(AppCommand::ClearLogs, &mut |_| {});
+    assert!(service.history().logs().is_empty());
 }
