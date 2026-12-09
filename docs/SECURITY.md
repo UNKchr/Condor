@@ -4,9 +4,6 @@
 
 Condor está desarrollado exclusivamente con fines legítimos de ingeniería de sistemas, diagnóstico, depuración de DLLs propias, pruebas automatizadas y estudio de Windows Internals.
 
-- No utilices Condor sobre procesos de terceros sin autorización explícita.
-- Condor **no** implementa técnicas de evasión de antivirus/EDR, bypass de UAC, explotación de drivers kernel ni desactivación de protecciones del sistema operativo (PPL, PatchGuard, HVCI).
-
 ---
 
 ## 2. Invariantes de Seguridad Implementadas
