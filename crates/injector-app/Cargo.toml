@@ -1,0 +1,15 @@
+[package]
+name = "injector-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+async-channel.workspace = true
+injector-domain.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

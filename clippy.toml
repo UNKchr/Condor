@@ -1,0 +1,5 @@
+allow-unwrap-in-tests = false
+allow-expect-in-tests = false
+allow-panic-in-tests = false
+allow-dbg-in-tests = false
+too-many-lines-threshold = 45

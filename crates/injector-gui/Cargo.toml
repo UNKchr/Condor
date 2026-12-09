@@ -1,0 +1,37 @@
+[package]
+name = "injector-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+default-run = "condor-dll-injector"
+
+[[bin]]
+name = "condor-dll-injector"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+gpui-kit = { workspace = true, default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+] }
+injector-app.workspace = true
+injector-domain.workspace = true
+injector-win32.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+    "test-support",
+] }
+
+[lints]
+workspace = true
