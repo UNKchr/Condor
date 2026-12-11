@@ -120,6 +120,10 @@ impl InjectionStrategy for CountingStrategy {
     ) -> Result<InjectionOutcome, DomainError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         sink.emit(InjectionEvent::now(InjectionStage::OpeningProcess, "open"));
+        sink.emit(InjectionEvent::now(
+            InjectionStage::CreatingRemoteThread,
+            "thread",
+        ));
         sink.emit(InjectionEvent::now(InjectionStage::Completed, "done"));
         Ok(InjectionOutcome {
             target_pid: request.target_pid(),

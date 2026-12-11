@@ -114,6 +114,10 @@ impl InjectionStrategy for WorkerMockStrategy {
             "opened mock process",
         ));
         sink.emit(InjectionEvent::now(
+            InjectionStage::CreatingRemoteThread,
+            "spawned mock thread",
+        ));
+        sink.emit(InjectionEvent::now(
             InjectionStage::Completed,
             "completed mock injection",
         ));

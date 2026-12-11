@@ -49,9 +49,9 @@ impl ProcessEnumerator for UiMockEnumerator {
             ProcessInfo {
                 pid: ProcessId::from_raw(300),
                 parent_pid: None,
-                name: String::from("legacy32.exe"),
-                executable_path: Some(PathBuf::from(r"C:\Apps\legacy32.exe")),
-                architecture: Some(Architecture::X86),
+                name: String::from("arm64_app.exe"),
+                executable_path: Some(PathBuf::from(r"C:\Apps\arm64_app.exe")),
+                architecture: Some(Architecture::Arm64),
                 session_id: Some(1),
                 creation_time: None,
                 integrity_level: None,
@@ -130,6 +130,10 @@ impl InjectionStrategy for UiMockStrategy {
         sink.emit(InjectionEvent::now(
             InjectionStage::OpeningProcess,
             "mock open",
+        ));
+        sink.emit(InjectionEvent::now(
+            InjectionStage::CreatingRemoteThread,
+            "mock thread",
         ));
         sink.emit(InjectionEvent::now(
             InjectionStage::Completed,

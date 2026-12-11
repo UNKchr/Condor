@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
 
-use injector_domain::model::process::{IntegrityLevel, ProcessId};
+use injector_domain::model::process::{Architecture, IntegrityLevel, ProcessId};
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE, WIN32_ERROR};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
@@ -15,6 +15,7 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::raii::handle::SafeHandle;
+use crate::strategy::wow64::is_wow64_loader_ready;
 
 /// Queries the Windows Mandatory Integrity Control (MIC) level of a target process handle.
 ///
@@ -49,6 +50,20 @@ pub fn probe_injectable(pid: ProcessId) -> bool {
     // SAFETY: `OpenProcess` succeeded and returned an owned process handle.
     let handle = unsafe { SafeHandle::from_raw(raw) };
     handle.is_some()
+}
+
+/// Probes whether `pid` is injectable with minimal rights AND, for 32-bit `WoW64` targets under a
+/// 64-bit host, confirms that 32-bit `kernel32.dll` is already mapped (excluding newly created
+/// suspended processes whose loader has not initialized yet).
+#[must_use]
+pub fn probe_injectable_for_arch(pid: ProcessId, arch: Option<Architecture>) -> bool {
+    if !probe_injectable(pid) {
+        return false;
+    }
+    if arch.is_some_and(|a| a.is_wow64_from(Architecture::host())) {
+        return is_wow64_loader_ready(pid);
+    }
+    true
 }
 
 fn query_integrity_label_buffer(token: &SafeHandle) -> Option<(Vec<u8>, usize)> {

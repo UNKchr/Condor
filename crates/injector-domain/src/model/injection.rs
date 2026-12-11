@@ -169,62 +169,6 @@ pub struct InjectionOutcome {
     pub elapsed: Duration,
 }
 
-/// Metadata for a module (DLL or main executable) currently loaded in a target process.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadedModule {
-    /// File name of the module (e.g. `kernel32.dll`).
-    pub name: String,
-    /// Full filesystem path of the module.
-    pub path: PathBuf,
-    /// 64-bit base virtual address in the target process.
-    pub base_address: u64,
-    /// Mapped image size in bytes (`MODULEINFO::SizeOfImage`).
-    pub image_size: u32,
-    /// Whether ejecting this module is blocked to protect critical OS/process stability.
-    pub is_system_critical: bool,
-}
-
-/// Result of attempting to eject (unload) a loaded DLL via remote `FreeLibrary`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EjectOutcome {
-    /// Target process ID.
-    pub target_pid: ProcessId,
-    /// Module base address passed to `FreeLibrary`.
-    pub base_address: u64,
-    /// Module file name.
-    pub module_name: String,
-    /// `true` if the module is no longer mapped in the target; `false` if `FreeLibrary` succeeded
-    /// but the module remains loaded (e.g. reference count > 1 or pinned).
-    pub unloaded: bool,
-    /// Total elapsed wall-clock duration.
-    pub elapsed: Duration,
-}
-
-/// Returns `true` if `module_name` is a core Windows system DLL or executable image whose
-/// remote unloading would crash the target process.
-#[must_use]
-pub fn is_system_critical_module(module_name: &str) -> bool {
-    let trimmed = module_name.trim();
-    if Path::new(trimmed)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-    {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "ntdll.dll"
-            | "kernel32.dll"
-            | "kernelbase.dll"
-            | "user32.dll"
-            | "gdi32.dll"
-            | "win32u.dll"
-            | "ucrtbase.dll"
-            | "msvcrt.dll"
-            | "advapi32.dll"
-            | "rpcrt4.dll"
-            | "sechost.dll"
-            | "combase.dll"
-    )
-}
+pub use crate::model::module::{
+    EjectOutcome, EjectVerification, LoadedModule, is_system_critical_module,
+};

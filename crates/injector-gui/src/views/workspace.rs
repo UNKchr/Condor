@@ -14,7 +14,7 @@ use crate::actions::{
 };
 use crate::app_state::AppState;
 use crate::theme::toggle_condor_theme;
-use crate::views::bottom_tabs::{BottomScrollHandles, render_bottom_tabs};
+use crate::views::bottom_tabs::{BottomTabHandles, render_bottom_tabs};
 use crate::views::dll_panel::render_dll_panel;
 use crate::views::header::{ElevateCallback, render_header};
 use crate::views::process_list::render_process_list;
@@ -25,6 +25,7 @@ pub struct CondorWorkspace {
     focus_handle: FocusHandle,
     filter_input: Entity<InputState>,
     pub(super) dll_input: Entity<InputState>,
+    watch_input: Entity<InputState>,
     process_scroll: UniformListScrollHandle,
     log_scroll: UniformListScrollHandle,
     modules_scroll: UniformListScrollHandle,
@@ -60,13 +61,18 @@ impl CondorWorkspace {
             .new(|cx| InputState::new(window, cx).placeholder("Filter by process name or PID..."));
         let dll_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(r"C:\path\to\payload.dll"));
-        let subscriptions = Self::wire_subscriptions(&state, &filter_input, &dll_input, window, cx);
+        let watch_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Process name to watch (e.g. ac_client.exe)")
+        });
+        let subscriptions =
+            Self::wire_subscriptions(&state, &filter_input, &dll_input, &watch_input, window, cx);
 
         Self {
             state,
             focus_handle,
             filter_input,
             dll_input,
+            watch_input,
             process_scroll: UniformListScrollHandle::new(),
             log_scroll: UniformListScrollHandle::new(),
             modules_scroll: UniformListScrollHandle::new(),
@@ -83,17 +89,22 @@ impl CondorWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (expected, log_rev, log_count) = {
+        let (expected_dll, expected_watch, log_rev, log_count) = {
             let snap = state.read(cx);
             (
                 snap.dll_path_text().to_owned(),
+                snap.watch_name_draft().to_owned(),
                 snap.log_revision(),
                 snap.log_count(),
             )
         };
-        if self.dll_input.read(cx).value().as_str() != expected.as_str() {
+        if self.dll_input.read(cx).value().as_str() != expected_dll.as_str() {
             self.dll_input
-                .update(cx, |input, cx| input.set_value(expected, window, cx));
+                .update(cx, |input, cx| input.set_value(expected_dll, window, cx));
+        }
+        if self.watch_input.read(cx).value().as_str() != expected_watch.as_str() {
+            self.watch_input
+                .update(cx, |input, cx| input.set_value(expected_watch, window, cx));
         }
         if log_rev != self.last_seen_log_revision {
             self.last_seen_log_revision = log_rev;
@@ -114,10 +125,11 @@ impl CondorWorkspace {
         let browse_for_panel = cx.listener(|this, (), window, cx| {
             this.open_dll_dialog(window, cx);
         });
-        let scrolls = BottomScrollHandles {
+        let handles = BottomTabHandles {
             logs: &self.log_scroll,
             modules: &self.modules_scroll,
             history: &self.history_scroll,
+            watch_input: &self.watch_input,
         };
 
         h_flex()
@@ -141,7 +153,7 @@ impl CondorWorkspace {
                         move |window, cx| browse_for_panel(&(), window, cx),
                         cx,
                     ))
-                    .child(render_bottom_tabs(&self.state, &scrolls, cx)),
+                    .child(render_bottom_tabs(&self.state, &handles, cx)),
             )
     }
 }

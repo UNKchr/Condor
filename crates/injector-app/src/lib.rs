@@ -11,4 +11,5 @@ pub mod history;
 mod modules;
 mod pipeline;
 pub mod service;
+pub mod watch;
 pub mod worker;

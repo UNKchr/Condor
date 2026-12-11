@@ -9,6 +9,7 @@ use injector_app::command::AppCommand;
 use injector_app::event::{AppEvent, LogEntry, LogLevel};
 use injector_app::history::{EventHistory, InjectionRecord};
 use injector_app::service::{InjectionService, PathResolver, ServiceDependencies};
+use injector_app::watch::WatchConfig;
 use injector_domain::error::DomainError;
 use injector_domain::model::injection::{
     InjectionMethod, InjectionOutcome, InjectionRequest, ModuleVerification,
@@ -112,6 +113,10 @@ impl InjectionStrategy for CountingStrategy {
         sink.emit(InjectionEvent::now(
             InjectionStage::OpeningProcess,
             "opened mock process",
+        ));
+        sink.emit(InjectionEvent::now(
+            InjectionStage::CreatingRemoteThread,
+            "spawned mock thread",
         ));
         sink.emit(InjectionEvent::now(InjectionStage::Completed, "done"));
         Ok(InjectionOutcome {
@@ -333,4 +338,36 @@ fn service_lists_modules_emits_history_and_clears_logs() {
     assert!(!service.history().logs().is_empty());
     service.handle_command(AppCommand::ClearLogs, &mut |_| {});
     assert!(service.history().logs().is_empty());
+}
+
+#[test]
+fn service_watch_detects_matching_process_once_and_stops() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut service = make_service(Architecture::X64, Arc::clone(&calls));
+    let mut events = Vec::new();
+
+    let cfg = WatchConfig {
+        process_name: String::from("ALPHA.EXE"),
+        dll_path: PathBuf::from(r"C:\Payloads\ok.dll"),
+        method: InjectionMethod::LoadLibraryW,
+        settle_delay: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+    };
+    assert!(service.handle_command(AppCommand::StartWatch(cfg), &mut |ev| events.push(ev)));
+    assert!(service.is_watching());
+
+    // First poll triggers auto-injection on matching PID 200.
+    service.poll_watch(&mut |ev| events.push(ev));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AppEvent::WatchTriggered { pid, .. } if *pid == ProcessId::from_raw(200)
+    )));
+
+    // Second poll while PID 200 is still alive must NOT re-inject the same PID.
+    service.poll_watch(&mut |ev| events.push(ev));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    assert!(service.handle_command(AppCommand::StopWatch, &mut |ev| events.push(ev)));
+    assert!(!service.is_watching());
 }

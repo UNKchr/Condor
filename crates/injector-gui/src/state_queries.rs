@@ -8,23 +8,22 @@ use injector_app::event::LogEntry;
 use injector_app::history::InjectionRecord;
 use injector_domain::error::DomainError;
 use injector_domain::model::injection::{InjectionOutcome, LoadedModule};
-use injector_domain::model::pe::{PeMetadata, PeSubsystem};
+use injector_domain::model::pe::PeMetadata;
 use injector_domain::model::process::{Architecture, PrivilegeLevel, ProcessId, ProcessInfo};
 use injector_domain::model::progress::OperationState;
 
 use crate::app_state::AppState;
 use crate::state_types::{
-    BottomTab, InjectReadiness, LogFilter, ModulesLoadState, ReadinessReason, format_utc_hms,
+    BottomTab, InjectReadiness, LogFilter, ModulesLoadState, ReadinessReason, WatchUiState,
+    check_pe_readiness, format_utc_hms,
 };
 
 impl AppState {
-    /// Returns the number of processes matching the active filter and architecture toggle.
     #[must_use]
     pub fn filtered_process_count(&self) -> usize {
         self.filtered_indices.len()
     }
 
-    /// Returns the process at `visible_idx` inside the cached filtered list.
     #[must_use]
     pub fn filtered_process_at(&self, visible_idx: usize) -> Option<&ProcessInfo> {
         self.filtered_indices
@@ -32,7 +31,6 @@ impl AppState {
             .and_then(|&idx| self.processes.get(idx))
     }
 
-    /// Returns filtered process entries matching the current search query and arch toggle.
     #[must_use]
     pub fn filtered_processes(&self) -> Vec<&ProcessInfo> {
         self.filtered_indices
@@ -54,48 +52,40 @@ impl AppState {
                 ReadinessReason::NoTargetSelected
             });
         };
-        let host = Architecture::host();
         if !proc_info.accessible || !proc_info.injectable {
             return InjectReadiness::Blocked(ReadinessReason::TargetNotInjectable);
         }
-        if proc_info.architecture != Some(host) {
+        let host = Architecture::host();
+        let Some(target_arch) = proc_info.architecture else {
             return InjectReadiness::Blocked(ReadinessReason::TargetArchMismatch {
-                target: proc_info.architecture,
+                target: None,
+                host,
+            });
+        };
+        if !host.can_inject_into(target_arch) {
+            return InjectReadiness::Blocked(ReadinessReason::TargetArchMismatch {
+                target: Some(target_arch),
                 host,
             });
         }
         if self.dll_path_text.trim().is_empty() {
             return InjectReadiness::Blocked(ReadinessReason::NoDllPath);
         }
-        if let Some(pe) = &self.inspected_pe {
-            if !pe.is_dll {
-                return InjectReadiness::Blocked(ReadinessReason::NotADll);
-            }
-            if pe.architecture != host {
-                return InjectReadiness::Blocked(ReadinessReason::DllArchMismatch {
-                    dll: pe.architecture,
-                    host,
-                });
-            }
-            if !matches!(
-                pe.subsystem,
-                PeSubsystem::WindowsGui | PeSubsystem::WindowsCui
-            ) {
-                return InjectReadiness::Blocked(ReadinessReason::UnsupportedSubsystem(
-                    pe.subsystem,
-                ));
-            }
-        }
-        InjectReadiness::Ready
+        let Some(pe) = &self.inspected_pe else {
+            return InjectReadiness::Blocked(if self.last_error.is_some() {
+                ReadinessReason::InspectionFailed
+            } else {
+                ReadinessReason::PeNotInspected
+            });
+        };
+        check_pe_readiness(pe, target_arch)
     }
 
-    /// Returns whether the Inject button should be enabled for the current target and DLL.
     #[must_use]
     pub fn can_inject(&self) -> bool {
         self.inject_readiness() == InjectReadiness::Ready
     }
 
-    /// Formats all currently visible (filtered) console logs as plain text for clipboard copy.
     #[must_use]
     pub fn format_visible_logs_text(&self) -> String {
         let mut out = String::new();
@@ -107,7 +97,6 @@ impl AppState {
         out
     }
 
-    /// Returns log entries matching [`Self::log_filter`].
     #[must_use]
     pub fn filtered_logs(&self) -> Vec<&LogEntry> {
         self.logs
@@ -148,8 +137,14 @@ impl AppState {
 
     #[must_use]
     pub fn selected_process(&self) -> Option<&ProcessInfo> {
-        let pid = self.selected_target.pid()?;
-        self.processes.iter().find(|proc_info| proc_info.pid == pid)
+        let crate::state_types::TargetSelection::Active { pid, creation_time } =
+            self.selected_target
+        else {
+            return None;
+        };
+        self.processes
+            .iter()
+            .find(|p| p.pid == pid && (creation_time.is_none() || p.creation_time == creation_time))
     }
 
     #[must_use]
@@ -213,7 +208,41 @@ impl AppState {
     }
 
     #[must_use]
+    pub fn modules_error(&self) -> Option<&str> {
+        match &self.modules_state {
+            ModulesLoadState::Error(msg) => Some(msg.as_str()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn history(&self) -> &[InjectionRecord] {
         &self.history
+    }
+
+    #[must_use]
+    pub fn watch_name_draft(&self) -> &str {
+        &self.watch_name_draft
+    }
+
+    #[must_use]
+    pub const fn watch_settle_ms(&self) -> u64 {
+        self.watch_settle_ms
+    }
+
+    #[must_use]
+    pub fn active_watch_target(&self) -> Option<&str> {
+        match &self.watch_state {
+            WatchUiState::Idle => None,
+            WatchUiState::Watching(cfg) => Some(cfg.process_name.as_str()),
+        }
+    }
+
+    #[must_use]
+    pub fn active_watch_dll(&self) -> Option<String> {
+        match &self.watch_state {
+            WatchUiState::Idle => None,
+            WatchUiState::Watching(cfg) => Some(cfg.dll_path.display().to_string()),
+        }
     }
 }

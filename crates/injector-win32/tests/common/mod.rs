@@ -23,15 +23,23 @@ pub(crate) struct E2eArtifacts {
 }
 
 static ARTIFACTS: OnceLock<Result<E2eArtifacts, String>> = OnceLock::new();
+static WOW64_ARTIFACTS: OnceLock<Result<E2eArtifacts, String>> = OnceLock::new();
 
 pub(crate) fn ensure_e2e_artifacts() -> Result<&'static E2eArtifacts, String> {
     ARTIFACTS
-        .get_or_init(build_e2e_artifacts)
+        .get_or_init(|| build_e2e_artifacts(None))
         .as_ref()
         .map_err(Clone::clone)
 }
 
-fn build_e2e_artifacts() -> Result<E2eArtifacts, String> {
+pub(crate) fn ensure_wow64_i686_artifacts() -> Result<&'static E2eArtifacts, String> {
+    WOW64_ARTIFACTS
+        .get_or_init(|| build_e2e_artifacts(Some("i686-pc-windows-msvc")))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn build_e2e_artifacts(target_triple: Option<&str>) -> Result<E2eArtifacts, String> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .parent()
@@ -39,8 +47,8 @@ fn build_e2e_artifacts() -> Result<E2eArtifacts, String> {
         .ok_or_else(|| String::from("failed to resolve workspace root"))?;
     let e2e_target_dir = workspace_root.join("target").join("e2e-artifacts");
 
-    let status = Command::new(env!("CARGO"))
-        .current_dir(workspace_root)
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(workspace_root)
         .args([
             "build",
             "--package",
@@ -49,17 +57,24 @@ fn build_e2e_artifacts() -> Result<E2eArtifacts, String> {
             "test-payload",
             "--target-dir",
         ])
-        .arg(&e2e_target_dir)
+        .arg(&e2e_target_dir);
+    if let Some(triple) = target_triple {
+        cmd.args(["--target", triple]);
+    }
+    let status = cmd
         .status()
         .map_err(|err| format!("failed to invoke cargo build for E2E artifacts: {err}"))?;
 
     if !status.success() {
         return Err(format!(
-            "cargo build for E2E artifacts failed with status {status}"
+            "cargo build for E2E artifacts ({target_triple:?}) failed with status {status}"
         ));
     }
 
-    let debug_dir = e2e_target_dir.join("debug");
+    let debug_dir = match target_triple {
+        Some(triple) => e2e_target_dir.join(triple).join("debug"),
+        None => e2e_target_dir.join("debug"),
+    };
     let target_exe = debug_dir.join("test-target.exe");
     let payload_dll = debug_dir.join("test_payload.dll");
     if !target_exe.is_file() || !payload_dll.is_file() {

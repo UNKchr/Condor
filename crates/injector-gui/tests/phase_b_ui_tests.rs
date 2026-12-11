@@ -176,6 +176,10 @@ impl InjectionStrategy for OkStrategy {
         sink: &mut dyn ProgressSink,
     ) -> Result<InjectionOutcome, DomainError> {
         sink.emit(InjectionEvent::now(InjectionStage::OpeningProcess, "open"));
+        sink.emit(InjectionEvent::now(
+            InjectionStage::CreatingRemoteThread,
+            "thread",
+        ));
         sink.emit(InjectionEvent::now(InjectionStage::Completed, "done"));
         Ok(InjectionOutcome {
             target_pid: req.target_pid(),

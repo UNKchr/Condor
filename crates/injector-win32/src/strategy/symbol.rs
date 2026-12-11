@@ -3,30 +3,48 @@
 use std::ffi::OsStr;
 
 use injector_domain::error::DomainError;
+use injector_domain::model::process::{Architecture, ProcessId};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::core::{PCSTR, s, w};
 
 use crate::error::{last_win32_error, win32_code_from_error};
+use crate::strategy::wow64::resolve_remote_wow64_symbol;
 use crate::utf16::encode_utf16_nul;
 
-/// Resolves the address of `kernel32!LoadLibraryW` in the current process.
+/// Resolves the address of `kernel32!LoadLibraryW` for `target_arch` in `pid` (native local
+/// lookup or `WoW64` 32-bit remote resolution).
 ///
 /// # Errors
 ///
 /// Returns [`DomainError::SymbolResolutionFailed`] if `kernel32.dll` or `LoadLibraryW` cannot be
 /// resolved.
-pub(super) fn resolve_load_library_w() -> Result<usize, DomainError> {
-    resolve_kernel32_symbol(s!("LoadLibraryW"), "LoadLibraryW")
+pub(super) fn resolve_load_library_w_for(
+    pid: ProcessId,
+    target_arch: Architecture,
+) -> Result<usize, DomainError> {
+    if target_arch.is_wow64_from(Architecture::host()) {
+        resolve_remote_wow64_symbol(pid, "kernel32.dll", "LoadLibraryW")
+    } else {
+        resolve_kernel32_symbol(s!("LoadLibraryW"), "LoadLibraryW")
+    }
 }
 
-/// Resolves the address of `kernel32!FreeLibrary` in the current process.
+/// Resolves the address of `kernel32!FreeLibrary` for `target_arch` in `pid` (native local
+/// lookup or `WoW64` 32-bit remote resolution).
 ///
 /// # Errors
 ///
 /// Returns [`DomainError::SymbolResolutionFailed`] if `kernel32.dll` or `FreeLibrary` cannot be
 /// resolved.
-pub(super) fn resolve_free_library() -> Result<usize, DomainError> {
-    resolve_kernel32_symbol(s!("FreeLibrary"), "FreeLibrary")
+pub(super) fn resolve_free_library_for(
+    pid: ProcessId,
+    target_arch: Architecture,
+) -> Result<usize, DomainError> {
+    if target_arch.is_wow64_from(Architecture::host()) {
+        resolve_remote_wow64_symbol(pid, "kernel32.dll", "FreeLibrary")
+    } else {
+        resolve_kernel32_symbol(s!("FreeLibrary"), "FreeLibrary")
+    }
 }
 
 fn resolve_kernel32_symbol(

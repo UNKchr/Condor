@@ -5,7 +5,7 @@ use injector_domain::error::DomainError;
 use injector_domain::model::process::{Architecture, ProcessId, ProcessInfo};
 
 use crate::app_state::AppState;
-use crate::state_types::{ModulesLoadState, TargetSelection};
+use crate::state_types::{ModulesLoadState, TargetSelection, WatchUiState, format_display_path};
 
 const MAX_UI_LOG_ENTRIES: usize = 500;
 
@@ -18,13 +18,7 @@ impl AppState {
                 request_id,
                 path,
                 metadata,
-            } => {
-                if request_id == self.inspect_generation {
-                    self.dll_path_text = path.display().to_string();
-                    self.inspected_pe = Some(metadata);
-                    self.last_error = None;
-                }
-            }
+            } => self.handle_dll_inspected(request_id, &path, metadata),
             AppEvent::ModulesLoaded {
                 request_id,
                 pid,
@@ -35,6 +29,11 @@ impl AppState {
                     self.request_modules_for(outcome.target_pid);
                 }
             }
+            AppEvent::WatchStateChanged {
+                active,
+                target_name,
+            } => self.handle_watch_state(active, target_name),
+            AppEvent::WatchTriggered { .. } => self.handle_watch_triggered(),
             AppEvent::HistoryUpdated(records) => self.history = records,
             AppEvent::StateChanged(next) => {
                 self.operation_state = next;
@@ -50,6 +49,44 @@ impl AppState {
                 error,
             } => self.handle_operation_failed(context, request_id, error),
             AppEvent::Log(entry) => self.push_log_entry(entry),
+        }
+    }
+
+    fn handle_dll_inspected(
+        &mut self,
+        request_id: u64,
+        path: &std::path::Path,
+        metadata: injector_domain::model::pe::PeMetadata,
+    ) {
+        if request_id == self.inspect_generation {
+            self.dll_path_text = format_display_path(path);
+            self.inspected_pe = Some(metadata);
+            self.last_error = None;
+        }
+    }
+
+    fn handle_watch_state(&mut self, active: bool, target_name: Option<String>) {
+        self.watch_state = if active {
+            let cfg = self.pending_watch_config.take().unwrap_or_else(|| {
+                injector_app::watch::WatchConfig {
+                    process_name: target_name.unwrap_or_default(),
+                    dll_path: std::path::PathBuf::from(self.dll_path_text.trim()),
+                    method: injector_domain::model::injection::InjectionMethod::LoadLibraryW,
+                    settle_delay: std::time::Duration::from_millis(self.watch_settle_ms),
+                    timeout: self.selected_timeout,
+                }
+            });
+            WatchUiState::Watching(cfg)
+        } else {
+            self.pending_watch_config = None;
+            WatchUiState::Idle
+        };
+    }
+
+    fn handle_watch_triggered(&mut self) {
+        if !self.refresh_in_flight {
+            self.refresh_in_flight =
+                self.dispatch(injector_app::command::AppCommand::RefreshProcesses);
         }
     }
 
@@ -81,12 +118,17 @@ impl AppState {
     fn handle_processes_updated(&mut self, list: Vec<ProcessInfo>) {
         self.refresh_in_flight = false;
         self.processes = list;
-        if let Some(pid) = self.selected_target.pid() {
-            let still_present = self.processes.iter().any(|p| p.pid == pid);
-            if still_present {
-                self.selected_target = TargetSelection::Active(pid);
+        if let TargetSelection::Active { pid, creation_time } = self.selected_target {
+            let same_instance = self.processes.iter().find(|p| {
+                p.pid == pid && (creation_time.is_none() || p.creation_time == creation_time)
+            });
+            if let Some(found) = same_instance {
+                self.selected_target = TargetSelection::Active {
+                    pid,
+                    creation_time: found.creation_time,
+                };
             } else {
-                self.selected_target = TargetSelection::Exited(pid);
+                self.selected_target = TargetSelection::Exited { pid, creation_time };
                 self.loaded_modules.clear();
                 self.modules_state = ModulesLoadState::Idle;
             }
@@ -124,7 +166,8 @@ impl AppState {
         }
         if context == "list_modules" {
             if request_id == Some(self.modules_generation) {
-                self.modules_state = ModulesLoadState::Idle;
+                self.modules_state = ModulesLoadState::Error(error.to_string());
+                self.last_error = Some(error);
             }
             return;
         }
@@ -152,7 +195,11 @@ fn matches_filter(
     only_compatible_arch: bool,
     host: Architecture,
 ) -> bool {
-    if only_compatible_arch && proc_info.architecture != Some(host) {
+    if only_compatible_arch
+        && !proc_info
+            .architecture
+            .is_some_and(|arch| host.can_inject_into(arch))
+    {
         return false;
     }
     if query.is_empty() {

@@ -90,6 +90,20 @@ pub enum AppEvent {
     },
     /// Remote DLL ejection (`FreeLibrary`) completed.
     ModuleEjected(EjectOutcome),
+    /// Watch & Auto-Inject session started or stopped.
+    WatchStateChanged {
+        /// Whether watch polling is currently active.
+        active: bool,
+        /// Target process name being watched, if active.
+        target_name: Option<String>,
+    },
+    /// Watch & Auto-Inject detected a matching target process and is triggering injection.
+    WatchTriggered {
+        /// Newly detected process ID.
+        pid: ProcessId,
+        /// Matched executable name.
+        process_name: String,
+    },
     /// Synchronized snapshot of recorded injection attempts (chronological).
     HistoryUpdated(Vec<InjectionRecord>),
     /// Workflow state machine transitioned to a new state.

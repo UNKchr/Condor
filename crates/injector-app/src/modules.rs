@@ -1,15 +1,17 @@
 //! Application-layer orchestration for loaded-module enumeration and remote DLL ejection.
 
+use std::path::Path;
 use std::time::Duration;
 
 use injector_domain::error::DomainError;
 use injector_domain::model::injection::{EjectOutcome, LoadedModule};
 use injector_domain::model::process::ProcessId;
-use injector_domain::model::progress::InjectionStage;
+use injector_domain::model::progress::{InjectionStage, OperationState};
 
 use crate::deps::ServiceDependencies;
 use crate::event::{AppEvent, LogEntry, LogLevel};
 use crate::history::EventHistory;
+use crate::pipeline::{format_inspection_summary, run_dll_inspection};
 
 pub(crate) fn handle_refresh_processes(
     deps: &ServiceDependencies,
@@ -152,6 +154,51 @@ fn emit_module_failure(
     emit(AppEvent::Log(entry));
 }
 
+/// Inspects PE headers/imports/hash for `path`, managing the `Inspecting` workflow state.
+pub(crate) fn handle_inspect_dll(
+    deps: &ServiceDependencies,
+    state: &mut OperationState,
+    history: &mut EventHistory,
+    request_id: u64,
+    path: &Path,
+    emit: &mut impl FnMut(AppEvent),
+) {
+    if let Err(err) = transition_state(state, OperationState::Inspecting, emit) {
+        emit_module_failure("inspect_dll", Some(request_id), err, history, emit);
+        return;
+    }
+    match run_dll_inspection(deps, path) {
+        Ok((canonical, metadata)) => {
+            let msg = format_inspection_summary(&canonical, &metadata);
+            tracing::info!(request_id, path = %canonical.display(), "{msg}");
+            emit(AppEvent::DllInspected {
+                request_id,
+                path: canonical,
+                metadata,
+            });
+            let entry = LogEntry::now(LogLevel::Info, None, msg);
+            history.push_log(entry.clone());
+            emit(AppEvent::Log(entry));
+            let _ = transition_state(state, OperationState::Idle, emit);
+        }
+        Err(error) => {
+            let _ = transition_state(state, OperationState::Failed, emit);
+            emit_module_failure("inspect_dll", Some(request_id), error, history, emit);
+        }
+    }
+}
+
+fn transition_state(
+    state: &mut OperationState,
+    next: OperationState,
+    emit: &mut impl FnMut(AppEvent),
+) -> Result<(), DomainError> {
+    let updated = state.transition_to(next)?;
+    *state = updated;
+    emit(AppEvent::StateChanged(updated));
+    Ok(())
+}
+
 fn format_eject_summary(outcome: &EjectOutcome) -> String {
     if outcome.unloaded {
         format!(
@@ -163,7 +210,7 @@ fn format_eject_summary(outcome: &EjectOutcome) -> String {
         )
     } else {
         format!(
-            "FreeLibrary succeeded for '{}' ({:#018x}) in PID {}, but module remains mapped (refcount > 1 or pinned)",
+            "FreeLibrary succeeded for '{}' ({:#018x}) in PID {}, but unload was not confirmed (refcount > 1 or verification unavailable)",
             outcome.module_name, outcome.base_address, outcome.target_pid
         )
     }

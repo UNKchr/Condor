@@ -10,6 +10,7 @@ use injector_domain::ports::enumerator::ProcessEnumerator;
 use injector_domain::ports::handle::ProcessOpener;
 use injector_domain::ports::module_inspector::ModuleEjector;
 use injector_domain::ports::pe_inspector::PeInspector;
+use injector_win32::pe::exports::{ExportLookup, lookup_pe_export_in_file};
 use injector_win32::pe::inspector::Win32PeInspector;
 use injector_win32::privilege::query_current_privilege_level;
 use injector_win32::process::enumerator::Win32ProcessEnumerator;
@@ -149,7 +150,7 @@ fn integrity_level_and_injectability_detected_on_current_process() -> Result<(),
 fn ejector_blocks_critical_system_modules_before_opening_process() {
     let ejector = Win32ModuleEjector::default();
     let other_pid = ProcessId::from_raw(std::process::id().saturating_add(99));
-    for critical in ["ntdll.dll", "KERNEL32.DLL", "notepad.exe"] {
+    for critical in ["ntdll.dll", "KERNEL32.DLL", "notepad.exe", "wow64.dll"] {
         let res = ejector.eject(
             &Win32ProcessOpener,
             other_pid,
@@ -160,4 +161,25 @@ fn ejector_blocks_critical_system_modules_before_opening_process() {
         );
         assert!(matches!(res, Err(DomainError::InvalidTargetProcess { .. })));
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn resolves_syswow64_kernel32_load_and_free_library_exports() -> Result<(), DomainError> {
+    let syswow64_k32 = Path::new(r"C:\Windows\SysWOW64\kernel32.dll");
+    let load_lib = lookup_pe_export_in_file(syswow64_k32, "LoadLibraryW")?;
+    let free_lib = lookup_pe_export_in_file(syswow64_k32, "FreeLibrary")?;
+    assert!(matches!(
+        load_lib,
+        Some(ExportLookup::Rva(rva)) if rva > 0
+    ));
+    assert!(matches!(
+        free_lib,
+        Some(ExportLookup::Rva(rva)) if rva > 0
+    ));
+    assert_eq!(
+        lookup_pe_export_in_file(syswow64_k32, "DefinitelyMissingCondorExport999")?,
+        None
+    );
+    Ok(())
 }

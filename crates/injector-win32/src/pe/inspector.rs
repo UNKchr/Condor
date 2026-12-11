@@ -11,7 +11,7 @@ use injector_domain::ports::pe_inspector::PeInspector;
 
 use crate::pe::hash::compute_file_sha256;
 use crate::pe::imports::inspect_imports_and_clr;
-use crate::pe::parser::{parse_dos_offset, parse_pe_nt_headers_detailed};
+use crate::pe::parser::{ParsedNtHeaders, parse_dos_offset, parse_pe_nt_headers_detailed};
 
 /// Initial NT+COFF+Optional+section header read (covers >99% of PE images in one small read).
 const INITIAL_NT_HEADERS_READ_BYTES: u64 = 4_096;
@@ -26,19 +26,27 @@ const SECTION_HEADER_BYTES: usize = 40;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32PeInspector;
 
+/// Opens `path` and parses its DOS/COFF/Optional/Section headers incrementally.
+pub(crate) fn open_and_parse_pe_headers(
+    path: &Path,
+) -> Result<(File, ParsedNtHeaders), DomainError> {
+    let mut file = File::open(path).map_err(|err| io_err(path, &err))?;
+    let file_size = file.metadata().map_err(|err| io_err(path, &err))?.len();
+
+    let dos_len = usize::try_from(file_size.min(64)).unwrap_or(64);
+    let mut dos_buf = vec![0_u8; dos_len];
+    file.read_exact(&mut dos_buf)
+        .map_err(|err| io_err(path, &err))?;
+
+    let pe_offset = parse_dos_offset(&dos_buf, file_size)?;
+    let nt_buf = read_nt_headers_incrementally(&mut file, path, file_size, pe_offset)?;
+    let parsed = parse_pe_nt_headers_detailed(path, file_size, pe_offset, &nt_buf)?;
+    Ok((file, parsed))
+}
+
 impl PeInspector for Win32PeInspector {
     fn inspect(&self, path: &Path) -> Result<PeMetadata, DomainError> {
-        let mut file = File::open(path).map_err(|err| io_err(path, &err))?;
-        let file_size = file.metadata().map_err(|err| io_err(path, &err))?.len();
-
-        let dos_len = usize::try_from(file_size.min(64)).unwrap_or(64);
-        let mut dos_buf = vec![0_u8; dos_len];
-        file.read_exact(&mut dos_buf)
-            .map_err(|err| io_err(path, &err))?;
-
-        let pe_offset = parse_dos_offset(&dos_buf, file_size)?;
-        let nt_buf = read_nt_headers_incrementally(&mut file, path, file_size, pe_offset)?;
-        let mut parsed = parse_pe_nt_headers_detailed(path, file_size, pe_offset, &nt_buf)?;
+        let (mut file, mut parsed) = open_and_parse_pe_headers(path)?;
 
         let (dependencies, is_il_only) = inspect_imports_and_clr(
             &mut file,

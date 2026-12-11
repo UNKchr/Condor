@@ -18,11 +18,12 @@ pub fn render_modules_tab(
     scroll_handle: &UniformListScrollHandle,
     cx: &App,
 ) -> impl IntoElement {
-    let (count, loading, has_target) = {
+    let (count, loading, error_msg, has_target) = {
         let snap = state.read(cx);
         (
             snap.loaded_modules().len(),
             snap.modules_loading(),
+            snap.modules_error().map(str::to_owned),
             snap.selected_process().is_some(),
         )
     };
@@ -34,7 +35,14 @@ pub fn render_modules_tab(
         .w_full()
         .min_h(px(140.0))
         .gap(px(8.0))
-        .child(render_modules_header(state, has_target, loading, count, cx))
+        .child(render_modules_header(
+            state,
+            has_target,
+            loading,
+            error_msg.as_deref(),
+            count,
+            cx,
+        ))
         .child(render_modules_list(state, count, scroll_handle, cx))
 }
 
@@ -42,19 +50,27 @@ fn render_modules_header(
     state: &Entity<AppState>,
     has_target: bool,
     loading: bool,
+    error_msg: Option<&str>,
     count: usize,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
     let refresh_state = state.clone();
+    let caption_color = if error_msg.is_some() {
+        theme.danger
+    } else {
+        theme.muted_foreground
+    };
     h_flex()
         .justify_between()
         .items_center()
         .child(
             div()
+                .id(ElementId::Name("modules-status-caption".into()))
+                .test_support()
                 .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(status_caption(has_target, loading, count)),
+                .text_color(caption_color)
+                .child(status_caption(has_target, loading, error_msg, count)),
         )
         .child(
             Button::new("refresh-modules-btn")
@@ -101,11 +117,18 @@ fn render_modules_list(
         )
 }
 
-fn status_caption(has_target: bool, loading: bool, count: usize) -> String {
+fn status_caption(
+    has_target: bool,
+    loading: bool,
+    error_msg: Option<&str>,
+    count: usize,
+) -> String {
     if !has_target {
         String::from("Select an accessible target process to inspect loaded DLLs.")
     } else if loading {
         String::from("Loading remote module list…")
+    } else if let Some(err) = error_msg {
+        format!("Failed to load modules: {err}")
     } else {
         format!("{count} loaded modules (critical Windows DLLs are protected from Eject)")
     }

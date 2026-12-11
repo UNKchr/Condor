@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use injector_domain::error::DomainError;
 use injector_domain::model::injection::{
-    EjectOutcome, RemoteThreadOutcome, is_system_critical_module,
+    EjectOutcome, EjectVerification, RemoteThreadOutcome, is_system_critical_module,
 };
 use injector_domain::model::process::{Architecture, ProcessAccess, ProcessId};
 use injector_domain::ports::handle::ProcessOpener;
@@ -14,7 +14,7 @@ use injector_domain::ports::module_inspector::{ModuleEjector, ModuleInspector};
 use injector_domain::validation::validate_timeout;
 
 use crate::strategy::module_check::Win32ModuleInspector;
-use crate::strategy::symbol::resolve_free_library;
+use crate::strategy::symbol::resolve_free_library_for;
 
 /// Minimal access rights required for remote `FreeLibrary` ejection (no `VM_WRITE` needed).
 const EJECT_MINIMAL_ACCESS: ProcessAccess =
@@ -62,9 +62,11 @@ impl ModuleEjector for Win32ModuleEjector {
         validate_eject_inputs(pid, base_address, module_name, timeout)?;
 
         let handle = opener.open(pid, EJECT_MINIMAL_ACCESS)?;
-        verify_live_eject_target(handle.as_ref(), pid, expected_creation_time)?;
+        let live_arch =
+            verify_live_eject_target(handle.as_ref(), pid, base_address, expected_creation_time)?;
+        verify_mapped_ejectable_module(self.module_inspector.as_ref(), pid, base_address)?;
 
-        let free_library_addr = resolve_free_library()?;
+        let free_library_addr = resolve_free_library_for(pid, live_arch)?;
         let param = usize::try_from(base_address).map_err(|_| DomainError::OsError {
             operation: "Win32ModuleEjector::eject",
             code: 0,
@@ -88,13 +90,13 @@ impl ModuleEjector for Win32ModuleEjector {
                 ),
             }),
             RemoteThreadOutcome::Completed { .. } => {
-                let unloaded =
+                let verification =
                     confirm_module_unloaded(self.module_inspector.as_ref(), pid, base_address);
                 Ok(EjectOutcome {
                     target_pid: pid,
                     base_address,
                     module_name: module_name.to_owned(),
-                    unloaded,
+                    unloaded: verification == EjectVerification::Unloaded,
                     elapsed: started.elapsed(),
                 })
             }
@@ -140,8 +142,9 @@ fn validate_eject_inputs(
 fn verify_live_eject_target(
     handle: &dyn injector_domain::ports::handle::ProcessHandle,
     pid: ProcessId,
+    base_address: u64,
     expected_creation_time: Option<u64>,
-) -> Result<(), DomainError> {
+) -> Result<Architecture, DomainError> {
     if handle.pid() != pid {
         return Err(DomainError::InvalidTargetProcess {
             pid,
@@ -157,10 +160,48 @@ fn verify_live_eject_target(
         return Err(DomainError::ProcessExited { pid });
     }
     let live_arch = handle.architecture()?;
-    if live_arch != Architecture::host() {
+    if !Architecture::host().can_inject_into(live_arch) {
         return Err(DomainError::InjectorTargetArchMismatch {
             injector: Architecture::host(),
             target: live_arch,
+        });
+    }
+    if live_arch.is_wow64_from(Architecture::host()) && u32::try_from(base_address).is_err() {
+        return Err(DomainError::OsError {
+            operation: "Win32ModuleEjector::eject",
+            code: 0,
+            message: format!(
+                "refusing to eject 64-bit address {base_address:#x} from 32-bit WoW64 PID {pid}"
+            ),
+        });
+    }
+    Ok(live_arch)
+}
+
+fn verify_mapped_ejectable_module(
+    inspector: &dyn ModuleInspector,
+    pid: ProcessId,
+    base_address: u64,
+) -> Result<(), DomainError> {
+    let Ok(modules) = inspector.list_modules(pid) else {
+        return Ok(());
+    };
+    if modules.is_empty() {
+        return Ok(());
+    }
+    let Some(found) = modules.iter().find(|m| m.base_address == base_address) else {
+        return Err(DomainError::InvalidTargetProcess {
+            pid,
+            reason: "requested module base address is not mapped in target process",
+        });
+    };
+    if found.is_system_critical
+        || is_system_critical_module(&found.name)
+        || is_system_critical_module(&found.path.to_string_lossy())
+    {
+        return Err(DomainError::InvalidTargetProcess {
+            pid,
+            reason: "ejecting critical Windows system or main executable modules is forbidden",
         });
     }
     Ok(())
@@ -170,11 +211,15 @@ fn confirm_module_unloaded(
     inspector: &dyn ModuleInspector,
     pid: ProcessId,
     base_address: u64,
-) -> bool {
+) -> EjectVerification {
     match inspector.list_modules(pid) {
         Ok(modules) if !modules.is_empty() => {
-            modules.iter().all(|m| m.base_address != base_address)
+            if modules.iter().all(|m| m.base_address != base_address) {
+                EjectVerification::Unloaded
+            } else {
+                EjectVerification::StillLoaded
+            }
         }
-        _ => true,
+        _ => EjectVerification::Unverified,
     }
 }

@@ -4,8 +4,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use async_channel::{Receiver, Sender, TrySendError};
+use async_channel::{Receiver, Sender, TryRecvError, TrySendError};
 use injector_domain::error::DomainError;
 
 use crate::command::AppCommand;
@@ -14,6 +15,8 @@ use crate::service::InjectionService;
 
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const WATCH_COMMAND_SLICE: Duration = Duration::from_millis(50);
 
 /// Handle to the dedicated background worker thread that owns [`InjectionService`].
 ///
@@ -106,8 +109,6 @@ impl AppWorkerHandle {
     fn signal_stop(&mut self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         self.cmd_tx.close();
-        // Close the event receiver so any blocked `event_tx.send_blocking()` returns `Err`
-        // immediately instead of deadlocking.
         self.event_rx.close();
     }
 }
@@ -120,41 +121,122 @@ fn run_worker_loop(
 ) {
     tracing::debug!("Condor background worker thread started");
     let mut deferred: Option<AppCommand> = None;
+    let mut next_watch_tick: Option<Instant> = None;
 
     while !shutdown.load(Ordering::SeqCst) {
-        let command = if let Some(next) = deferred.take() {
-            next
-        } else if let Ok(next) = cmd_rx.recv_blocking() {
-            next
+        if service.is_watching() {
+            next_watch_tick.get_or_insert_with(|| Instant::now() + WATCH_POLL_INTERVAL);
         } else {
-            break;
-        };
+            next_watch_tick = None;
+        }
 
+        let next = next_worker_step(&mut deferred, next_watch_tick, cmd_rx, shutdown);
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-
-        // Coalesce consecutive duplicate `RefreshProcesses` commands already queued.
-        if matches!(command, AppCommand::RefreshProcesses) {
-            while let Ok(peeked) = cmd_rx.try_recv() {
-                if !matches!(peeked, AppCommand::RefreshProcesses) {
-                    deferred = Some(peeked);
+        let command = match next {
+            WorkerNext::Closed => break,
+            WorkerNext::WatchTick => {
+                next_watch_tick = Some(Instant::now() + WATCH_POLL_INTERVAL);
+                if !run_watch_tick(&mut service, event_tx, shutdown) {
                     break;
                 }
+                continue;
             }
-        }
-
+            WorkerNext::Command(cmd) => coalesce_refresh(cmd, cmd_rx, &mut deferred),
+        };
         let mut keep_running = true;
-        let continue_loop = service.handle_command(command, &mut |event| {
+        let cont = service.handle_command(command, &mut |event| {
             if shutdown.load(Ordering::SeqCst) || event_tx.send_blocking(event).is_err() {
                 keep_running = false;
             }
         });
-        if !continue_loop || !keep_running {
+        if !cont || !keep_running {
             break;
         }
     }
     tracing::debug!("Condor background worker thread stopped");
+}
+
+fn next_worker_step(
+    deferred: &mut Option<AppCommand>,
+    next_watch_tick: Option<Instant>,
+    cmd_rx: &Receiver<AppCommand>,
+    shutdown: &AtomicBool,
+) -> WorkerNext {
+    if let Some(deadline) = next_watch_tick
+        && Instant::now() >= deadline
+    {
+        return WorkerNext::WatchTick;
+    }
+    if let Some(next) = deferred.take() {
+        return WorkerNext::Command(next);
+    }
+    if let Some(deadline) = next_watch_tick {
+        return wait_command_or_watch_tick(cmd_rx, shutdown, deadline);
+    }
+    cmd_rx
+        .recv_blocking()
+        .map_or(WorkerNext::Closed, WorkerNext::Command)
+}
+
+fn coalesce_refresh(
+    command: AppCommand,
+    cmd_rx: &Receiver<AppCommand>,
+    deferred: &mut Option<AppCommand>,
+) -> AppCommand {
+    if matches!(command, AppCommand::RefreshProcesses) {
+        while let Ok(peeked) = cmd_rx.try_recv() {
+            if !matches!(peeked, AppCommand::RefreshProcesses) {
+                *deferred = Some(peeked);
+                break;
+            }
+        }
+    }
+    command
+}
+
+fn run_watch_tick(
+    service: &mut InjectionService,
+    event_tx: &Sender<AppEvent>,
+    shutdown: &AtomicBool,
+) -> bool {
+    let mut keep_running = true;
+    service.poll_watch(&mut |event| {
+        if shutdown.load(Ordering::SeqCst) || event_tx.send_blocking(event).is_err() {
+            keep_running = false;
+        }
+    });
+    keep_running
+}
+
+enum WorkerNext {
+    Command(AppCommand),
+    WatchTick,
+    Closed,
+}
+
+fn wait_command_or_watch_tick(
+    cmd_rx: &Receiver<AppCommand>,
+    shutdown: &AtomicBool,
+    deadline: Instant,
+) -> WorkerNext {
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            return WorkerNext::Closed;
+        }
+        match cmd_rx.try_recv() {
+            Ok(cmd) => return WorkerNext::Command(cmd),
+            Err(TryRecvError::Closed) => return WorkerNext::Closed,
+            Err(TryRecvError::Empty) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return WorkerNext::WatchTick;
+                }
+                thread::sleep((deadline - now).min(WATCH_COMMAND_SLICE));
+            }
+        }
+    }
 }
 
 impl Drop for AppWorkerHandle {

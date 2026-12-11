@@ -22,9 +22,9 @@ use windows::Win32::System::Threading::{
 use crate::error::map_os_error;
 use crate::privilege::query_current_privilege_level;
 use crate::process::arch::{detect_process_architecture, query_process_creation_time};
-use crate::process::integrity::{probe_injectable, query_process_integrity};
+use crate::process::integrity::{probe_injectable_for_arch, query_process_integrity};
 use crate::process::query::{
-    INITIAL_IMAGE_PATH_LEN, is_handle_alive, query_image_path, query_session_id,
+    INITIAL_IMAGE_PATH_LEN, is_handle_alive, query_image_path, query_parent_pid, query_session_id,
 };
 use crate::raii::handle::SafeHandle;
 use crate::utf16::decode_utf16_nul;
@@ -85,16 +85,20 @@ impl ProcessEnumerator for Win32ProcessEnumerator {
         let executable_path = query_image_path(&handle, &mut path_buf);
         let creation_time = query_process_creation_time(pid, &handle).ok();
         let integrity_level = query_process_integrity(&handle);
-        let injectable = probe_injectable(pid);
+        let injectable = probe_injectable_for_arch(pid, architecture);
+        let parent_pid = query_parent_pid(&handle);
         let name = executable_path
             .as_deref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if name.is_empty() {
+            return find_in_snapshot(pid);
+        }
 
         Ok(Some(ProcessInfo {
             pid,
-            parent_pid: None,
+            parent_pid,
             name,
             executable_path,
             architecture,
@@ -210,10 +214,11 @@ fn inspect_limited_details(pid: ProcessId, path_buf: &mut Vec<u16>) -> LimitedDe
         return LimitedDetails::default();
     };
 
+    let architecture = detect_process_architecture(pid, &handle).ok();
     LimitedDetails {
         accessible: true,
-        injectable: probe_injectable(pid),
-        architecture: detect_process_architecture(pid, &handle).ok(),
+        injectable: probe_injectable_for_arch(pid, architecture),
+        architecture,
         executable_path: query_image_path(&handle, path_buf),
         creation_time: query_process_creation_time(pid, &handle).ok(),
         integrity_level: query_process_integrity(&handle),

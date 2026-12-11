@@ -8,15 +8,16 @@ use injector_domain::error::DomainError;
 use injector_domain::model::injection::{
     InjectionMethod, InjectionOutcome, RemoteThreadOutcome, ValidatedInjectionRequest,
 };
-use injector_domain::model::process::{ProcessAccess, ProcessId};
+use injector_domain::model::process::{Architecture, ProcessAccess, ProcessId};
 use injector_domain::model::progress::{InjectionEvent, InjectionStage};
 use injector_domain::ports::handle::{ProcessHandle, ProcessOpener, RemoteMemory};
 use injector_domain::ports::module_inspector::ModuleInspector;
 use injector_domain::ports::strategy::{InjectionStrategy, ProgressSink};
 
 use crate::strategy::module_check::Win32ModuleInspector;
-use crate::strategy::symbol::{encode_path_utf16_bytes, resolve_load_library_w};
+use crate::strategy::symbol::{encode_path_utf16_bytes, resolve_load_library_w_for};
 use crate::strategy::verify::{verify_live_target, verify_loaded_module};
+use crate::strategy::wow64::ensure_wow64_pointer;
 use crate::utf16::strip_verbatim_prefix_if_short;
 
 /// Classic DLL injection strategy using `kernel32!LoadLibraryW` via `CreateRemoteThread`.
@@ -114,14 +115,9 @@ fn execute_remote_load(
     sink: &mut dyn ProgressSink,
 ) -> Result<u32, DomainError> {
     let pid = request.target_pid();
-    let mut remote_mem = write_remote_path(handle, pid, wide_bytes, sink)?;
-
-    emit(
-        sink,
-        InjectionStage::ResolvingEntryPoint,
-        "Resolving kernel32!LoadLibraryW",
-    );
-    let load_library_addr = resolve_load_library_w()?;
+    let is_wow64 = request.architecture().is_wow64_from(Architecture::host());
+    let mut remote_mem = write_remote_path(handle, pid, wide_bytes, is_wow64, sink)?;
+    let load_library_addr = resolve_load_entry(pid, request.architecture(), is_wow64, sink)?;
 
     emit(
         sink,
@@ -164,6 +160,21 @@ fn execute_remote_load(
     }
 }
 
+fn resolve_load_entry(
+    pid: ProcessId,
+    target_arch: Architecture,
+    is_wow64: bool,
+    sink: &mut dyn ProgressSink,
+) -> Result<usize, DomainError> {
+    let label = if is_wow64 {
+        "Resolving 32-bit SysWOW64\\kernel32!LoadLibraryW"
+    } else {
+        "Resolving kernel32!LoadLibraryW"
+    };
+    emit(sink, InjectionStage::ResolvingEntryPoint, label);
+    resolve_load_library_w_for(pid, target_arch)
+}
+
 fn handle_thread_timeout(
     pid: ProcessId,
     timeout: Duration,
@@ -188,6 +199,7 @@ fn write_remote_path(
     handle: &dyn ProcessHandle,
     pid: ProcessId,
     wide_bytes: &[u8],
+    is_wow64: bool,
     sink: &mut dyn ProgressSink,
 ) -> Result<Box<dyn RemoteMemory>, DomainError> {
     emit(
@@ -196,6 +208,9 @@ fn write_remote_path(
         format!("Allocating {} bytes in PID {pid}", wide_bytes.len()),
     );
     let remote_mem = handle.allocate_remote(wide_bytes.len())?;
+    if is_wow64 {
+        ensure_wow64_pointer(pid, remote_mem.address(), wide_bytes.len())?;
+    }
 
     emit(
         sink,

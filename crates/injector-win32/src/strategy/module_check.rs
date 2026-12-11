@@ -15,7 +15,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     TH32CS_SNAPMODULE32,
 };
 use windows::Win32::System::ProcessStatus::{
-    EnumProcessModulesEx, GetModuleFileNameExW, LIST_MODULES_ALL,
+    ENUM_PROCESS_MODULES_EX_FLAGS, EnumProcessModulesEx, GetModuleFileNameExW, LIST_MODULES_ALL,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
 
@@ -95,6 +95,13 @@ fn find_via_psapi(pid: ProcessId, expected_wide: &[u16]) -> PsapiLookup {
 }
 
 pub(super) fn enum_process_modules(process: &SafeHandle) -> Option<Vec<HMODULE>> {
+    enum_process_modules_with_filter(process, LIST_MODULES_ALL)
+}
+
+pub(super) fn enum_process_modules_with_filter(
+    process: &SafeHandle,
+    filter: ENUM_PROCESS_MODULES_EX_FLAGS,
+) -> Option<Vec<HMODULE>> {
     let mut capacity = 128_usize;
     for _ in 0..8 {
         let mut modules = vec![HMODULE::default(); capacity];
@@ -109,7 +116,7 @@ pub(super) fn enum_process_modules(process: &SafeHandle) -> Option<Vec<HMODULE>>
                 modules.as_mut_ptr(),
                 cb,
                 &raw mut needed,
-                LIST_MODULES_ALL,
+                filter,
             )
         }
         .ok()?;

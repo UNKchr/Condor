@@ -1,43 +1,64 @@
 //! UI-specific enums, readiness diagnostics, timeout presets, and pure timestamp formatting.
 
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use injector_app::event::LogLevel;
+use injector_app::watch::WatchConfig;
 use injector_domain::model::pe::PeSubsystem;
 use injector_domain::model::process::{Architecture, ProcessId};
+
+pub(crate) use crate::state_format::check_pe_readiness;
+pub use crate::state_format::{format_display_path, format_utc_hms};
 
 /// Selectable injection timeout presets in seconds (all within domain bounds 100ms..=60s).
 pub const TIMEOUT_PRESET_SECS: &[u64] = &[1, 5, 15, 30, 60];
 
-/// Selection lifecycle for the target process in `AppState`.
+/// Selectable Watch & Auto-Inject settle delay presets in milliseconds.
+pub const WATCH_DELAY_PRESET_MS: &[u64] = &[0, 500, 1500];
+
+/// Lifecycle of the UI Watch & Auto-Inject controller.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum WatchUiState {
+    #[default]
+    Idle,
+    Watching(WatchConfig),
+}
+
+/// Selection lifecycle for the target process in `AppState`, pinned by `creation_time`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum TargetSelection {
     #[default]
     None,
-    Active(ProcessId),
-    Exited(ProcessId),
+    Active {
+        pid: ProcessId,
+        creation_time: Option<u64>,
+    },
+    Exited {
+        pid: ProcessId,
+        creation_time: Option<u64>,
+    },
 }
 
 impl TargetSelection {
     pub(crate) const fn pid(self) -> Option<ProcessId> {
         match self {
             Self::None => None,
-            Self::Active(pid) | Self::Exited(pid) => Some(pid),
+            Self::Active { pid, .. } | Self::Exited { pid, .. } => Some(pid),
         }
     }
 
     pub(crate) const fn is_exited(self) -> bool {
-        matches!(self, Self::Exited(_))
+        matches!(self, Self::Exited { .. })
     }
 }
 
 /// Loading state for the target process's remote module list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) enum ModulesLoadState {
     #[default]
     Idle,
     Loading,
+    Error(String),
 }
 
 /// Active tab inside the bottom diagnostics panel.
@@ -50,6 +71,8 @@ pub enum BottomTab {
     Modules,
     /// Chronological history of past injection attempts.
     History,
+    /// Process-name Watch & Auto-Inject controller.
+    Watch,
 }
 
 impl BottomTab {
@@ -60,6 +83,7 @@ impl BottomTab {
             Self::Console => 0,
             Self::Modules => 1,
             Self::History => 2,
+            Self::Watch => 3,
         }
     }
 
@@ -69,6 +93,7 @@ impl BottomTab {
         match index {
             1 => Self::Modules,
             2 => Self::History,
+            3 => Self::Watch,
             _ => Self::Console,
         }
     }
@@ -116,12 +141,16 @@ pub enum ReadinessReason {
     },
     /// No payload DLL path has been entered or chosen.
     NoDllPath,
+    /// Path was entered or edited but PE inspection has not completed yet.
+    PeNotInspected,
+    /// Last PE inspection failed; user must fix the path before injecting.
+    InspectionFailed,
     /// Inspected binary lacks `IMAGE_FILE_DLL`.
     NotADll,
-    /// Inspected DLL architecture does not match the host injector.
+    /// Inspected DLL architecture does not match the selected target process architecture.
     DllArchMismatch {
         dll: Architecture,
-        host: Architecture,
+        target: Architecture,
     },
     /// Inspected DLL targets an unsupported non-user-mode subsystem.
     UnsupportedSubsystem(PeSubsystem),
@@ -137,15 +166,23 @@ impl fmt::Display for ReadinessReason {
                 f.write_str("Target requires higher privileges (try Elevate UAC)")
             }
             Self::TargetArchMismatch { target, host } => match target {
-                Some(arch) => write!(f, "Architecture mismatch: target is {arch}, host is {host}"),
+                Some(arch) => write!(
+                    f,
+                    "Unsupported target architecture: target is {arch}, host is {host}"
+                ),
                 None => write!(f, "Target architecture is unknown (access restricted)"),
             },
             Self::NoDllPath => f.write_str("Select or drop a payload DLL file"),
+            Self::PeNotInspected => f.write_str("Inspect the DLL payload before injecting"),
+            Self::InspectionFailed => f.write_str("PE inspection failed for the selected DLL"),
             Self::NotADll => {
                 f.write_str("Selected PE binary is not a DLL (IMAGE_FILE_DLL missing)")
             }
-            Self::DllArchMismatch { dll, host } => {
-                write!(f, "DLL architecture mismatch: DLL is {dll}, host is {host}")
+            Self::DllArchMismatch { dll, target } => {
+                write!(
+                    f,
+                    "DLL architecture mismatch: DLL is {dll}, target is {target}"
+                )
             }
             Self::UnsupportedSubsystem(subsys) => {
                 write!(f, "Unsupported PE subsystem for LoadLibraryW: {subsys}")
@@ -161,17 +198,4 @@ pub enum InjectReadiness {
     Ready,
     /// Blocked for a specific user-facing reason.
     Blocked(ReadinessReason),
-}
-
-/// Formats a [`SystemTime`] as `[HH:MM:SS]` UTC without external datetime dependencies.
-#[must_use]
-pub fn format_utc_hms(timestamp: SystemTime) -> String {
-    let secs = timestamp
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let day_secs = secs % 86_400;
-    let hours = day_secs / 3_600;
-    let minutes = (day_secs % 3_600) / 60;
-    let seconds = day_secs % 60;
-    format!("{hours:02}:{minutes:02}:{seconds:02}")
 }

@@ -4,6 +4,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{Context, Entity, ExternalPaths, PathPromptOptions, Subscription, Window};
 
 use crate::app_state::AppState;
+use crate::state_types::format_display_path;
 use crate::views::workspace::CondorWorkspace;
 
 impl CondorWorkspace {
@@ -11,6 +12,7 @@ impl CondorWorkspace {
         state: &Entity<AppState>,
         filter_input: &Entity<InputState>,
         dll_input: &Entity<InputState>,
+        watch_input: &Entity<InputState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Subscription> {
@@ -42,10 +44,21 @@ impl CondorWorkspace {
                 }
             },
         );
+        let watch_sub = cx.subscribe_in(
+            watch_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let name = input.read(cx).value().to_string();
+                    this.state
+                        .update(cx, |s, cx| s.set_watch_name_draft(name, cx));
+                }
+            },
+        );
         let state_sub = cx.observe_in(state, window, |this, state, window, cx| {
             this.sync_from_state(&state, window, cx);
         });
-        vec![filter_sub, dll_sub, state_sub]
+        vec![filter_sub, dll_sub, watch_sub, state_sub]
     }
 
     pub(super) fn open_dll_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -65,7 +78,7 @@ impl CondorWorkspace {
             let Some(chosen) = paths.into_iter().next() else {
                 return;
             };
-            let text = chosen.display().to_string();
+            let text = format_display_path(&chosen);
             let _ = cx.update(|window, cx| {
                 dll_input.update(cx, |input, cx| input.set_value(text, window, cx));
                 state.update(cx, |s, cx| s.set_dll_path(chosen, cx));
@@ -83,7 +96,7 @@ impl CondorWorkspace {
         let Some(chosen) = paths.paths().first().cloned() else {
             return;
         };
-        let text = chosen.display().to_string();
+        let text = format_display_path(&chosen);
         self.dll_input
             .update(cx, |input, cx| input.set_value(text, window, cx));
         self.state.update(cx, |s, cx| s.set_dll_path(chosen, cx));

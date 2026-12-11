@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{TestTargetGuard, ensure_e2e_artifacts, host_ctx};
+use common::{TestTargetGuard, ensure_e2e_artifacts, ensure_wow64_i686_artifacts, host_ctx};
 use injector_domain::error::DomainError;
 use injector_domain::model::injection::{InjectionMethod, InjectionRequest, ModuleVerification};
 use injector_domain::model::pe::PeValidationError;
@@ -190,5 +190,87 @@ fn e2e_injects_lists_loaded_modules_and_ejects_via_free_library()
     let modules_after = Win32ModuleInspector.list_modules(target_pid)?;
     assert!(modules_after.iter().all(|m| m.base_address != base_address));
     assert!(target_guard.stop_cleanly()?);
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn e2e_wow64_x64_to_x86_injects_lists_32bit_modules_and_ejects()
+-> Result<(), Box<dyn std::error::Error>> {
+    let artifacts = ensure_wow64_i686_artifacts()?;
+    let target_guard = TestTargetGuard::spawn(&artifacts.target_exe)?;
+    let pid = target_guard.pid();
+
+    let target_info = Win32ProcessEnumerator
+        .find_by_pid(pid)?
+        .ok_or(DomainError::ProcessNotFound { pid })?;
+    assert_eq!(target_info.architecture, Some(Architecture::X86));
+    assert!(target_info.injectable);
+
+    let canonical_dll = normalize_windows_path(&artifacts.payload_dll)?;
+    let pe_meta = Win32PeInspector.inspect(&canonical_dll)?;
+    assert_eq!(pe_meta.architecture, Architecture::X86);
+
+    let event = NamedEvent::create_manual_reset(&format!(r"Local\CondorTestPayload_{pid}"))?;
+    let req = InjectionRequest::new(pid, canonical_dll.clone(), InjectionMethod::LoadLibraryW);
+    let validated =
+        validate_injection_request(host_ctx(), &req, &target_info, &pe_meta, canonical_dll)?;
+    let mut sink = NoopProgressSink;
+    let outcome =
+        LoadLibraryWStrategy::default().inject(&Win32ProcessOpener, &validated, &mut sink)?;
+    assert!(event.wait(Duration::from_secs(3))?);
+
+    let ModuleVerification::Verified { base_address } = outcome.verification else {
+        return Err(String::from("expected verified 32-bit WoW64 base address").into());
+    };
+    assert!(u32::try_from(base_address).is_ok());
+    verify_wow64_modules_and_eject(pid, base_address, target_info.creation_time)?;
+    assert!(target_guard.stop_cleanly()?);
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+fn verify_wow64_modules_and_eject(
+    pid: injector_domain::model::process::ProcessId,
+    base_address: u64,
+    creation_time: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let modules = Win32ModuleInspector.list_modules(pid)?;
+    assert!(
+        modules
+            .iter()
+            .all(|m| u32::try_from(m.base_address).is_ok())
+    );
+    let injected = modules
+        .iter()
+        .find(|m| m.base_address == base_address)
+        .ok_or("injected 32-bit test_payload.dll missing from WoW64 list_modules")?;
+
+    // Rejects attempting to eject a 64-bit address from a 32-bit WoW64 target.
+    let bad_64bit = Win32ModuleEjector::default().eject(
+        &Win32ProcessOpener,
+        pid,
+        0x7FF0_0000_0000,
+        "custom.dll",
+        creation_time,
+        Duration::from_secs(2),
+    );
+    assert!(matches!(bad_64bit, Err(DomainError::OsError { .. })));
+
+    let eject_out = Win32ModuleEjector::default().eject(
+        &Win32ProcessOpener,
+        pid,
+        base_address,
+        &injected.name,
+        creation_time,
+        Duration::from_secs(5),
+    )?;
+    assert!(eject_out.unloaded);
+    assert!(
+        Win32ModuleInspector
+            .list_modules(pid)?
+            .iter()
+            .all(|m| m.base_address != base_address)
+    );
     Ok(())
 }

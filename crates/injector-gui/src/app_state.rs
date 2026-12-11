@@ -9,6 +9,7 @@ use injector_app::command::AppCommand;
 use injector_app::event::{LogEntry, LogLevel};
 use injector_app::history::InjectionRecord;
 use injector_app::service::InjectionService;
+use injector_app::watch::WatchConfig;
 use injector_app::worker::AppWorkerHandle;
 use injector_domain::error::DomainError;
 use injector_domain::model::injection::{
@@ -19,7 +20,9 @@ use injector_domain::model::process::{PrivilegeLevel, ProcessId, ProcessInfo};
 use injector_domain::model::progress::OperationState;
 
 use crate::backend::WorkerBridge;
-use crate::state_types::{BottomTab, LogFilter, ModulesLoadState, TargetSelection};
+use crate::state_types::{
+    BottomTab, LogFilter, ModulesLoadState, TargetSelection, WatchUiState, format_display_path,
+};
 
 /// Root reactive UI state synchronized asynchronously from `injector-app`.
 #[derive(Debug)]
@@ -49,6 +52,10 @@ pub struct AppState {
     pub(crate) modules_generation: u64,
     pub(crate) modules_state: ModulesLoadState,
     pub(crate) history: Vec<InjectionRecord>,
+    pub(crate) watch_name_draft: String,
+    pub(crate) watch_settle_ms: u64,
+    pub(crate) pending_watch_config: Option<WatchConfig>,
+    pub(crate) watch_state: WatchUiState,
 }
 
 impl AppState {
@@ -67,19 +74,7 @@ impl AppState {
     }
 
     fn with_bridge(bridge: WorkerBridge, cx: &mut Context<Self>) -> Self {
-        let rx = bridge.subscribe_events();
-        let event_loop = cx.spawn(async move |weak_state, cx| {
-            while let Ok(event) = rx.recv().await {
-                let updated = weak_state.update(cx, |state, cx| {
-                    state.apply_event(event);
-                    cx.notify();
-                });
-                if updated.is_err() {
-                    break;
-                }
-            }
-        });
-
+        let event_loop = Self::spawn_event_loop(&bridge, cx);
         let mut state = Self {
             bridge,
             _event_loop: event_loop,
@@ -106,10 +101,29 @@ impl AppState {
             modules_generation: 0,
             modules_state: ModulesLoadState::Idle,
             history: Vec::new(),
+            watch_name_draft: String::new(),
+            watch_settle_ms: 500,
+            pending_watch_config: None,
+            watch_state: WatchUiState::Idle,
         };
         state.dispatch(AppCommand::QueryPrivilegeLevel);
         state.refresh_in_flight = state.dispatch(AppCommand::RefreshProcesses);
         state
+    }
+
+    fn spawn_event_loop(bridge: &WorkerBridge, cx: &mut Context<Self>) -> Task<()> {
+        let rx = bridge.subscribe_events();
+        cx.spawn(async move |weak_state, cx| {
+            while let Ok(event) = rx.recv().await {
+                let updated = weak_state.update(cx, |state, cx| {
+                    state.apply_event(event);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
     }
 
     /// Dispatches a fresh process enumeration request to the worker if none is already in flight.
@@ -140,8 +154,13 @@ impl AppState {
 
     /// Selects a target process by PID and asynchronously loads its modules if accessible.
     pub fn select_process(&mut self, pid: ProcessId, cx: &mut Context<Self>) {
-        let changed = self.selected_target.pid() != Some(pid);
-        self.selected_target = TargetSelection::Active(pid);
+        let creation_time = self
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .and_then(|p| p.creation_time);
+        let changed = self.selected_target != TargetSelection::Active { pid, creation_time };
+        self.selected_target = TargetSelection::Active { pid, creation_time };
         if changed {
             self.request_modules_for(pid);
         }
@@ -163,7 +182,7 @@ impl AppState {
     /// Updates the candidate DLL path and triggers correlated PE inspection on the worker.
     pub fn set_dll_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.inspect_generation = self.inspect_generation.wrapping_add(1);
-        self.dll_path_text = path.display().to_string();
+        self.dll_path_text = format_display_path(&path);
         self.inspected_pe = None;
         self.last_error = None;
         if !path.as_os_str().is_empty() {

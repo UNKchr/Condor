@@ -123,7 +123,8 @@ const fn validate_pid_invariants(
     Ok(())
 }
 
-/// Validates that injector, target process, and payload DLL share a known matching architecture.
+/// Validates that `injector` can inject into `target` (native match or `x64 -> x86` `WoW64`) and
+/// that the payload DLL matches `target` exactly.
 ///
 /// # Errors
 ///
@@ -143,7 +144,7 @@ pub const fn validate_architectures(
     if !dll.is_known() {
         return Err(DomainError::UnsupportedArchitecture { arch: dll });
     }
-    if !arch_eq(injector, target) {
+    if !injector.can_inject_into(target) {
         return Err(DomainError::InjectorTargetArchMismatch { injector, target });
     }
     if !arch_eq(target, dll) {

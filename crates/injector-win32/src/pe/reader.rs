@@ -17,6 +17,7 @@ pub(super) const PE32_PLUS_MAGIC: u16 = 0x020B;
 pub(super) const PE32_MIN_OPT_SIZE: usize = 96;
 pub(super) const PE32_PLUS_MIN_OPT_SIZE: usize = 112;
 pub(super) const MAX_DATA_DIRECTORIES: u32 = 16;
+pub(super) const EXPORT_DIRECTORY_INDEX: usize = 0;
 pub(super) const IMPORT_DIRECTORY_INDEX: usize = 1;
 pub(super) const CLR_DIRECTORY_INDEX: usize = 14;
 pub(super) const DATA_DIRECTORY_ENTRY_SIZE: usize = 8;
@@ -129,6 +130,11 @@ fn validate_header_size_bounds(check: &OptionalInvariantCheck) -> Result<(), PeV
             reason: "SizeOfHeaders is greater than or equal to SizeOfImage",
         });
     }
+    if check.entry_point_rva != 0 && check.entry_point_rva < check.size_of_headers {
+        return Err(PeValidationError::CorruptHeader {
+            reason: "AddressOfEntryPoint points inside PE headers",
+        });
+    }
     if u64::from(check.size_of_headers) > check.file_size {
         return Err(PeValidationError::TruncatedHeader {
             section: "SizeOfHeaders exceeds file size",
@@ -141,6 +147,7 @@ pub(super) fn validate_section_table(
     nt_bytes: &[u8],
     table_offset: usize,
     section_count: u16,
+    size_of_headers: u32,
     file_size: u64,
 ) -> Result<Vec<SectionMapping>, PeValidationError> {
     let table_len = usize::from(section_count)
@@ -163,31 +170,50 @@ pub(super) fn validate_section_table(
     let mut sections = Vec::with_capacity(usize::from(section_count));
     for idx in 0..usize::from(section_count) {
         let entry = table_offset + idx * SECTION_HEADER_SIZE;
-        let virtual_size = read_u32(nt_bytes, entry + 8, "section VirtualSize")?;
-        let virtual_address = read_u32(nt_bytes, entry + 12, "section VirtualAddress")?;
-        let raw_size = read_u32(nt_bytes, entry + 16, "section SizeOfRawData")?;
-        let raw_ptr = read_u32(nt_bytes, entry + 20, "section PointerToRawData")?;
-        if raw_size > 0 {
-            if raw_ptr == 0 {
-                return Err(PeValidationError::CorruptHeader {
-                    reason: "section with SizeOfRawData > 0 has PointerToRawData == 0",
-                });
-            }
-            let end = u64::from(raw_ptr).checked_add(u64::from(raw_size));
-            if end.is_none_or(|byte_end| byte_end > file_size) {
-                return Err(PeValidationError::TruncatedHeader {
-                    section: "section raw data exceeds file size",
-                });
-            }
-        }
-        sections.push(SectionMapping {
-            virtual_address,
-            virtual_size,
-            raw_ptr,
-            raw_size,
-        });
+        sections.push(parse_section_entry(
+            nt_bytes,
+            entry,
+            size_of_headers,
+            file_size,
+        )?);
     }
     Ok(sections)
+}
+
+fn parse_section_entry(
+    nt_bytes: &[u8],
+    entry: usize,
+    size_of_headers: u32,
+    file_size: u64,
+) -> Result<SectionMapping, PeValidationError> {
+    let virtual_size = read_u32(nt_bytes, entry + 8, "section VirtualSize")?;
+    let virtual_address = read_u32(nt_bytes, entry + 12, "section VirtualAddress")?;
+    let raw_size = read_u32(nt_bytes, entry + 16, "section SizeOfRawData")?;
+    let raw_ptr = read_u32(nt_bytes, entry + 20, "section PointerToRawData")?;
+    if raw_size > 0 {
+        if raw_ptr == 0 {
+            return Err(PeValidationError::CorruptHeader {
+                reason: "section with SizeOfRawData > 0 has PointerToRawData == 0",
+            });
+        }
+        if raw_ptr < size_of_headers {
+            return Err(PeValidationError::CorruptHeader {
+                reason: "section PointerToRawData overlaps PE headers",
+            });
+        }
+        let end = u64::from(raw_ptr).checked_add(u64::from(raw_size));
+        if end.is_none_or(|byte_end| byte_end > file_size) {
+            return Err(PeValidationError::TruncatedHeader {
+                section: "section raw data exceeds file size",
+            });
+        }
+    }
+    Ok(SectionMapping {
+        virtual_address,
+        virtual_size,
+        raw_ptr,
+        raw_size,
+    })
 }
 
 pub(super) fn read_data_directory(

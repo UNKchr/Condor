@@ -27,14 +27,15 @@ Gracias por tu interés en contribuir a **Condor**. Este proyecto sigue estánda
 Ninguna funcionalidad o corrección se considera completa sin cobertura en sus capas correspondientes:
 
 1. **Unit tests (mockeados):** lógica de dominio, máquina de estados, validaciones PE/rutas y casos límite mediante mocks de los puertos de `injector-domain` (ej. `NoopModuleInspector`).
-2. **Integration & E2E tests (Windows reales):** pruebas en `crates/injector-win32/tests/` usando el arnés compartido `common/mod.rs` (`TestTargetGuard`, `test-target.exe` y `test_payload.dll` + `NamedEvent`) garantizando limpieza RAII incluso ante fallos.
+2. **Integration & E2E tests (Windows reales):** pruebas en `crates/injector-win32/tests/` usando el arnés compartido `common/mod.rs` (`TestTargetGuard`, `test-target.exe` y `test_payload.dll` + `NamedEvent`) tanto en `x64` como en `i686-pc-windows-msvc` (WoW64 `x64 → x86`), garantizando limpieza RAII incluso ante fallos.
 3. **UI tests (GPUI headless):** pruebas de estado, renderizado virtualizado e interacciones clave en `crates/injector-gui/tests/` con `#[gpui_kit::test]` y `TestAppContext`.
+4. **Tests adversariales / Chaos:** suites `chaos_break_*`, `red_team_*` y `audit_*` verificando invariantes de seguridad, reciclaje de PID y casos límite de PE/rutas.
 
 ---
 
 ## 3. Definition of Done (Gate de Calidad)
 
-Antes de abrir un Pull Request, ejecuta y verifica que los tres comandos pasen con código de salida `0` y **cero warnings**:
+Antes de abrir un Pull Request, asegúrate de tener instalado el target `i686-pc-windows-msvc` (`rustup target add i686-pc-windows-msvc`) y verifica que los tres comandos pasen con código de salida `0` y **cero warnings** (el pipeline [`.github/workflows/ci.yml`](.github/workflows/ci.yml) ejecuta este mismo gate más la verificación de `≤ 250` líneas por archivo de producción y compilación `--release` en `windows-latest`):
 
 ```powershell
 cargo fmt --all -- --check

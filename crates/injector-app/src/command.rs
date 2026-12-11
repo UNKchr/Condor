@@ -6,6 +6,8 @@ use std::time::Duration;
 use injector_domain::model::injection::InjectionRequest;
 use injector_domain::model::process::ProcessId;
 
+use crate::watch::WatchConfig;
+
 /// Asynchronous command handled by [`crate::service::InjectionService`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCommand {
@@ -41,6 +43,10 @@ pub enum AppCommand {
     },
     /// Validates and executes a DLL injection request.
     Inject(InjectionRequest),
+    /// Starts Watch & Auto-Inject monitoring for a process name.
+    StartWatch(WatchConfig),
+    /// Stops any active Watch & Auto-Inject session.
+    StopWatch,
     /// Clears retained application log history.
     ClearLogs,
     /// Requests graceful shutdown of the background worker loop.

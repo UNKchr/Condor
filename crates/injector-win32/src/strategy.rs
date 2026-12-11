@@ -6,3 +6,4 @@ pub mod module_check;
 pub mod module_list;
 mod symbol;
 mod verify;
+pub(crate) mod wow64;

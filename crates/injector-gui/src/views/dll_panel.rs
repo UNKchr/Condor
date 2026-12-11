@@ -48,7 +48,12 @@ pub fn render_dll_panel(
         })
         .child(render_path_bar(state, dll_input, on_browse))
         .child(render_timeout_bar(state, timeout_secs, cx))
-        .child(render_pe_summary(state, pe_meta.as_ref(), cx))
+        .child(render_pe_summary(
+            state,
+            pe_meta.as_ref(),
+            selected_proc.as_ref().and_then(|p| p.architecture),
+            cx,
+        ))
         .when_some(last_outcome.as_ref(), |this, outcome| {
             this.child(render_outcome_card(state, outcome, cx))
         })

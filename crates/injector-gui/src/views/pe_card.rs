@@ -19,6 +19,7 @@ use crate::app_state::AppState;
 pub fn render_pe_summary(
     state: &Entity<AppState>,
     pe: Option<&PeMetadata>,
+    target_arch: Option<Architecture>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -44,7 +45,7 @@ pub fn render_pe_summary(
         .border_1()
         .border_color(theme.border)
         .bg(theme.muted)
-        .child(render_pe_tags(meta))
+        .child(render_pe_tags(meta, target_arch))
         .child(div().text_xs().text_color(theme.foreground).child(format!(
             "Size: {} B  •  ImageSize: {:#x}  •  Entry RVA: {:#x}  •  Sections: {}  •  Imports: {}",
             meta.file_size,
@@ -103,19 +104,13 @@ fn render_sha256_row(state: &Entity<AppState>, hash: String, cx: &App) -> impl I
         )
 }
 
-fn render_pe_tags(meta: &PeMetadata) -> impl IntoElement {
+fn render_pe_tags(meta: &PeMetadata, target_arch: Option<Architecture>) -> impl IntoElement {
     let dll_tag = if meta.is_dll {
         Tag::success().xsmall().child("IMAGE_FILE_DLL")
     } else {
         Tag::danger().xsmall().child("NOT A DLL")
     };
-    let arch_tag = if meta.architecture == Architecture::host() {
-        Tag::success().xsmall().child(meta.architecture.to_string())
-    } else {
-        Tag::danger()
-            .xsmall()
-            .child(format!("Mismatch: {}", meta.architecture))
-    };
+    let arch_tag = build_pe_arch_tag(meta.architecture, target_arch);
     let missing_count = meta.missing_dependency_count();
 
     h_flex()
@@ -138,4 +133,35 @@ fn render_pe_tags(meta: &PeMetadata) -> impl IntoElement {
                     .child(format!("{missing_count} Missing Deps")),
             )
         })
+}
+
+fn build_pe_arch_tag(
+    dll_arch: Architecture,
+    target_arch: Option<Architecture>,
+) -> impl IntoElement {
+    let host = Architecture::host();
+    match target_arch {
+        Some(target) if dll_arch == target && host.can_inject_into(target) => {
+            let label = if target.is_wow64_from(host) {
+                format!("{dll_arch} (WoW64)")
+            } else {
+                dll_arch.to_string()
+            };
+            Tag::success().xsmall().child(label)
+        }
+        Some(target) => Tag::danger()
+            .xsmall()
+            .child(format!("Mismatch: {dll_arch} != {target}")),
+        None if host.can_inject_into(dll_arch) => {
+            let label = if dll_arch.is_wow64_from(host) {
+                format!("{dll_arch} (WoW64)")
+            } else {
+                dll_arch.to_string()
+            };
+            Tag::success().xsmall().child(label)
+        }
+        None => Tag::danger()
+            .xsmall()
+            .child(format!("Unsupported: {dll_arch}")),
+    }
 }

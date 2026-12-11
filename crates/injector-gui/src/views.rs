@@ -9,5 +9,6 @@ pub mod modules_tab;
 pub mod pe_card;
 pub mod process_list;
 pub mod target_details;
+pub mod watch_tab;
 pub mod workspace;
 mod workspace_io;

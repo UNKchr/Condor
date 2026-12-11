@@ -108,7 +108,7 @@ fn rejects_system_idle_and_self_injection() {
 }
 
 #[test]
-fn rejects_cross_architecture_combinations() {
+fn validates_wow64_and_rejects_invalid_cross_architecture_combinations() {
     let dll = PathBuf::from(r"C:\Payloads\sample.dll");
     let req = InjectionRequest::new(
         ProcessId::from_raw(2048),
@@ -116,35 +116,49 @@ fn rejects_cross_architecture_combinations() {
         InjectionMethod::LoadLibraryW,
     );
 
-    // x64 injector -> x86 target
+    // x64 injector -> x86 WoW64 target + x86 DLL is supported.
     let x86_proc = sample_process(2048, Some(Architecture::X86));
     let x86_pe = sample_pe(Architecture::X86, true);
-    let res = validate_injection_request(sample_ctx(), &req, &x86_proc, &x86_pe, dll.clone());
+    let ok = validate_injection_request(sample_ctx(), &req, &x86_proc, &x86_pe, dll.clone());
+    assert!(ok.is_ok());
+
+    // x64 injector -> x86 target + x64 DLL is ALWAYS rejected.
+    let x64_pe = sample_pe(Architecture::X64, true);
     assert_eq!(
-        res,
-        Err(DomainError::InjectorTargetArchMismatch {
-            injector: Architecture::X64,
+        validate_injection_request(sample_ctx(), &req, &x86_proc, &x64_pe, dll.clone()),
+        Err(DomainError::TargetDllArchMismatch {
             target: Architecture::X86,
+            dll: Architecture::X64,
         })
     );
 
-    // x64 injector + x64 target -> x86 DLL
+    // x86 injector -> x64 target is rejected.
+    let x86_ctx = ValidationContext {
+        injector_arch: Architecture::X86,
+        injector_pid: ProcessId::from_raw(1000),
+    };
     let x64_proc = sample_process(2048, Some(Architecture::X64));
-    let res = validate_injection_request(sample_ctx(), &req, &x64_proc, &x86_pe, dll.clone());
     assert_eq!(
-        res,
+        validate_injection_request(x86_ctx, &req, &x64_proc, &x64_pe, dll.clone()),
+        Err(DomainError::InjectorTargetArchMismatch {
+            injector: Architecture::X86,
+            target: Architecture::X64,
+        })
+    );
+
+    // x64 injector + x64 target -> x86 DLL is rejected.
+    assert_eq!(
+        validate_injection_request(sample_ctx(), &req, &x64_proc, &x86_pe, dll.clone()),
         Err(DomainError::TargetDllArchMismatch {
             target: Architecture::X64,
             dll: Architecture::X86,
         })
     );
 
-    // Unknown target architecture
+    // Unknown target architecture is rejected.
     let unknown_proc = sample_process(2048, None);
-    let x64_pe = sample_pe(Architecture::X64, true);
-    let res = validate_injection_request(sample_ctx(), &req, &unknown_proc, &x64_pe, dll);
     assert_eq!(
-        res,
+        validate_injection_request(sample_ctx(), &req, &unknown_proc, &x64_pe, dll),
         Err(DomainError::UnknownTargetArchitecture {
             pid: ProcessId::from_raw(2048),
         })

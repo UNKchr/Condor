@@ -228,10 +228,10 @@ fn render_process_label(proc_info: &ProcessInfo, cx: &App) -> impl IntoElement +
 }
 
 fn render_arch_tag(arch: Option<Architecture>) -> impl IntoElement {
+    let host = Architecture::host();
     match arch {
-        Some(value) if value == Architecture::host() => {
-            Tag::success().xsmall().child(value.to_string())
-        }
+        Some(value) if value == host => Tag::success().xsmall().child(value.to_string()),
+        Some(value) if value.is_wow64_from(host) => Tag::info().xsmall().child(value.to_string()),
         Some(value) => Tag::warning().xsmall().child(value.to_string()),
         None => Tag::secondary().xsmall().child("Locked"),
     }

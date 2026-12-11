@@ -1,16 +1,20 @@
 //! Low-level Win32 process metadata queries (image path, liveness, session ID).
 
+use std::ffi::c_void;
+use std::mem::size_of;
 use std::path::PathBuf;
 
 use injector_domain::model::process::ProcessId;
 use windows::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+    ERROR_INSUFFICIENT_BUFFER, HANDLE, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WIN32_ERROR,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, PROCESS_NAME_WIN32, QueryFullProcessImageNameW, WaitForSingleObject,
 };
-use windows::core::PWSTR;
+use windows::core::{PWSTR, s, w};
 
 use crate::raii::handle::SafeHandle;
 
@@ -81,4 +85,56 @@ pub(super) fn query_session_id(pid: ProcessId) -> Option<u32> {
     unsafe { ProcessIdToSessionId(pid.as_u32(), &raw mut session) }
         .ok()
         .map(|()| session)
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ProcessBasicInformation {
+    exit_status: i32,
+    peb_base_address: usize,
+    affinity_mask: usize,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+type NtQueryInformationProcessFn = unsafe extern "system" fn(
+    process_handle: HANDLE,
+    process_information_class: u32,
+    process_information: *mut c_void,
+    process_information_length: u32,
+    return_length: *mut u32,
+) -> i32;
+
+/// Queries the parent PID (`InheritedFromUniqueProcessId`) in O(1) via documented
+/// `ntdll!NtQueryInformationProcess(ProcessBasicInformation)`.
+pub(super) fn query_parent_pid(handle: &SafeHandle) -> Option<ProcessId> {
+    // SAFETY: `ntdll.dll` is permanently loaded in every Win32 process and both strings are static
+    // NUL-terminated constants.
+    let ntdll = unsafe { GetModuleHandleW(w!("ntdll.dll")) }.ok()?;
+    // SAFETY: `ntdll` is a valid module handle and `s!("NtQueryInformationProcess")` is static.
+    let raw_proc = unsafe { GetProcAddress(ntdll, s!("NtQueryInformationProcess")) }?;
+    // SAFETY: `NtQueryInformationProcess` has the documented `winternl.h` stdcall/system ABI.
+    let nt_query: NtQueryInformationProcessFn = unsafe { std::mem::transmute(raw_proc) };
+
+    let mut info = ProcessBasicInformation::default();
+    let mut returned = 0_u32;
+    let info_len = u32::try_from(size_of::<ProcessBasicInformation>()).ok()?;
+    // SAFETY: `handle` has `PROCESS_QUERY_LIMITED_INFORMATION`, `info` is a valid writable
+    // `ProcessBasicInformation` struct of size `info_len`, and `returned` is a valid out-ptr.
+    let status = unsafe {
+        nt_query(
+            handle.as_raw(),
+            0, // ProcessBasicInformation
+            (&raw mut info).cast::<c_void>(),
+            info_len,
+            &raw mut returned,
+        )
+    };
+    if status < 0 || info.inherited_from_unique_process_id == 0 {
+        return None;
+    }
+    u32::try_from(info.inherited_from_unique_process_id)
+        .ok()
+        .map(ProcessId::from_raw)
 }

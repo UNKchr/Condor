@@ -54,8 +54,10 @@ pub(crate) fn run_injection_pipeline(
         .enumerator
         .find_by_pid(pid)?
         .ok_or(DomainError::ProcessNotFound { pid })?;
+    preflight_target_access(deps, &target_info)?;
 
     let canonical_path = deps.path_resolver.resolve(&request.dll_path)?;
+    validate_dll_path(&canonical_path)?;
     let pe_meta = deps.pe_inspector.inspect(&canonical_path)?;
     let validated = validate_injection_request(
         deps.validation_ctx,
@@ -79,6 +81,32 @@ pub(crate) fn run_injection_pipeline(
     let outcome = strategy.inject(deps.opener.as_ref(), &validated, &mut bridge);
     bridge.finalize(&outcome);
     outcome
+}
+
+fn preflight_target_access(
+    deps: &ServiceDependencies,
+    target: &ProcessInfo,
+) -> Result<(), DomainError> {
+    if !target.accessible || !target.injectable {
+        return Err(DomainError::AccessDenied {
+            pid: target.pid,
+            operation: "run_injection_pipeline",
+        });
+    }
+    let target_arch = target
+        .architecture
+        .ok_or(DomainError::UnknownTargetArchitecture { pid: target.pid })?;
+    if !deps
+        .validation_ctx
+        .injector_arch
+        .can_inject_into(target_arch)
+    {
+        return Err(DomainError::InjectorTargetArchMismatch {
+            injector: deps.validation_ctx.injector_arch,
+            target: target_arch,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn format_inspection_summary(
@@ -164,8 +192,9 @@ impl<'a, F: FnMut(AppEvent) + Send> CallbackProgressSink<'a, F> {
             let _ = self.advance_state(InjectionStage::Completed);
             return;
         }
-        if let Some(completed_event) = self.deferred_completed.take() {
-            let _ = self.advance_state(InjectionStage::Completed);
+        if let Some(completed_event) = self.deferred_completed.take()
+            && self.advance_state(InjectionStage::Completed)
+        {
             (self.emit)(AppEvent::InjectionProgress(completed_event));
         }
     }
@@ -188,7 +217,14 @@ impl<F: FnMut(AppEvent) + Send> ProgressSink for CallbackProgressSink<'_, F> {
             return;
         }
 
-        let _ = self.advance_state(stage);
+        if !self.advance_state(stage) {
+            tracing::warn!(
+                pid = %self.pid,
+                stage = %stage,
+                "Ignored illegal or regressive injection stage"
+            );
+            return;
+        }
         let message = event.message.clone();
         (self.emit)(AppEvent::InjectionProgress(event));
 

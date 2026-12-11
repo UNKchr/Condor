@@ -1,7 +1,5 @@
 //! Application use-case orchestrator coordinating `injector-domain` ports.
 
-use std::path::Path;
-
 use injector_domain::error::DomainError;
 use injector_domain::model::injection::{InjectionOutcome, InjectionRequest};
 use injector_domain::model::progress::{InjectionStage, OperationState};
@@ -12,11 +10,11 @@ pub use crate::deps::{PathResolver, ServiceDependencies, StdPathResolver};
 use crate::event::{AppEvent, LogEntry, LogLevel};
 use crate::history::EventHistory;
 use crate::modules::{
-    handle_eject_module, handle_list_modules, handle_query_privilege, handle_refresh_processes,
+    handle_eject_module, handle_inspect_dll, handle_list_modules, handle_query_privilege,
+    handle_refresh_processes,
 };
-use crate::pipeline::{
-    format_inspection_summary, format_outcome_summary, run_dll_inspection, run_injection_pipeline,
-};
+use crate::pipeline::{format_outcome_summary, run_injection_pipeline};
+use crate::watch::{WatchSession, activate_watch, deactivate_watch, poll_watch_trigger};
 
 /// Stateful application service executing commands and emitting structured [`AppEvent`]s.
 #[derive(Debug)]
@@ -24,6 +22,7 @@ pub struct InjectionService {
     deps: ServiceDependencies,
     state: OperationState,
     history: EventHistory,
+    watch: Option<WatchSession>,
 }
 
 impl InjectionService {
@@ -34,6 +33,7 @@ impl InjectionService {
             deps,
             state: OperationState::Idle,
             history: EventHistory::default(),
+            watch: None,
         }
     }
 
@@ -41,6 +41,12 @@ impl InjectionService {
     #[must_use]
     pub const fn state(&self) -> OperationState {
         self.state
+    }
+
+    /// Returns `true` when Watch & Auto-Inject monitoring is active.
+    #[must_use]
+    pub const fn is_watching(&self) -> bool {
+        self.watch.is_some()
     }
 
     /// Returns the bounded event and injection history.
@@ -64,9 +70,14 @@ impl InjectionService {
             AppCommand::QueryPrivilegeLevel => {
                 handle_query_privilege(&self.deps, &mut self.history, emit);
             }
-            AppCommand::InspectDll { request_id, path } => {
-                self.inspect_dll(request_id, &path, emit);
-            }
+            AppCommand::InspectDll { request_id, path } => handle_inspect_dll(
+                &self.deps,
+                &mut self.state,
+                &mut self.history,
+                request_id,
+                &path,
+                emit,
+            ),
             AppCommand::ListModules { request_id, pid } => {
                 handle_list_modules(&self.deps, &mut self.history, request_id, pid, emit);
             }
@@ -84,34 +95,28 @@ impl InjectionService {
                 timeout,
                 emit,
             ),
-            AppCommand::Inject(request) => self.execute_injection(&request, emit),
+            AppCommand::Inject(req) => self.execute_injection(&req, emit),
+            AppCommand::StartWatch(cfg) => {
+                activate_watch(&mut self.watch, cfg, &mut self.history, emit);
+            }
+            AppCommand::StopWatch => deactivate_watch(&mut self.watch, &mut self.history, emit),
             AppCommand::ClearLogs => self.history.clear_logs(),
-            AppCommand::Shutdown => return false,
+            AppCommand::Shutdown => {
+                self.watch = None;
+                return false;
+            }
         }
         true
     }
 
-    fn inspect_dll(&mut self, request_id: u64, path: &Path, emit: &mut impl FnMut(AppEvent)) {
-        if let Err(err) = self.transition(OperationState::Inspecting, emit) {
-            self.emit_failure("inspect_dll", Some(request_id), err, emit);
+    /// Polls the active Watch & Auto-Inject session once against the live process list.
+    pub fn poll_watch(&mut self, emit: &mut (impl FnMut(AppEvent) + Send)) {
+        if self.watch.is_none() || self.state.is_busy() {
             return;
         }
-        match run_dll_inspection(&self.deps, path) {
-            Ok((canonical, metadata)) => {
-                let msg = format_inspection_summary(&canonical, &metadata);
-                tracing::info!(request_id, path = %canonical.display(), "{msg}");
-                emit(AppEvent::DllInspected {
-                    request_id,
-                    path: canonical,
-                    metadata,
-                });
-                self.record_log(LogLevel::Info, None, msg, emit);
-                let _ = self.transition(OperationState::Idle, emit);
-            }
-            Err(error) => {
-                let _ = self.transition(OperationState::Failed, emit);
-                self.emit_failure("inspect_dll", Some(request_id), error, emit);
-            }
+        if let Some(req) = poll_watch_trigger(&mut self.watch, &self.deps, &mut self.history, emit)
+        {
+            self.execute_injection(&req, emit);
         }
     }
 
@@ -150,11 +155,12 @@ impl InjectionService {
         emit: &mut impl FnMut(AppEvent),
     ) {
         let pid = request.target_pid;
-        let Ok(outcome) = result else {
-            if let Err(error) = result {
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
                 self.record_failed_injection(request, error, emit);
+                return;
             }
-            return;
         };
         if let Err(err) = self.transition(OperationState::Succeeded { pid }, emit) {
             self.record_failed_injection(request, err, emit);
@@ -169,7 +175,9 @@ impl InjectionService {
             true,
             summary.clone(),
         );
-        self.emit_history(emit);
+        emit(AppEvent::HistoryUpdated(
+            self.history.records().iter().cloned().collect(),
+        ));
         emit(AppEvent::InjectionSucceeded(outcome));
         self.record_log(
             LogLevel::Success,
@@ -192,15 +200,11 @@ impl InjectionService {
             false,
             error.to_string(),
         );
-        self.emit_history(emit);
-        let _ = self.transition(OperationState::Failed, emit);
-        self.emit_failure("inject", None, error, emit);
-    }
-
-    fn emit_history(&self, emit: &mut impl FnMut(AppEvent)) {
         emit(AppEvent::HistoryUpdated(
             self.history.records().iter().cloned().collect(),
         ));
+        let _ = self.transition(OperationState::Failed, emit);
+        self.emit_failure("inject", None, error, emit);
     }
 
     fn transition(

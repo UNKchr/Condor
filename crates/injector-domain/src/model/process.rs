@@ -84,6 +84,25 @@ impl Architecture {
     pub const fn is_known(self) -> bool {
         !matches!(self, Self::Unknown(_))
     }
+
+    /// Returns `true` if an injector compiled for `self` can inject into a process of `target`
+    /// architecture (native match, plus `x64 -> x86` `WoW64` cross-architecture support).
+    #[must_use]
+    pub const fn can_inject_into(self, target: Self) -> bool {
+        matches!(
+            (self, target),
+            (Self::X64, Self::X64 | Self::X86)
+                | (Self::X86, Self::X86)
+                | (Self::Arm64, Self::Arm64)
+        )
+    }
+
+    /// Returns `true` when `self` represents a 32-bit `x86` `WoW64` target being operated on by a
+    /// 64-bit `x64` injector.
+    #[must_use]
+    pub const fn is_wow64_from(self, injector: Self) -> bool {
+        matches!((injector, self), (Self::X64, Self::X86))
+    }
 }
 
 impl fmt::Display for Architecture {

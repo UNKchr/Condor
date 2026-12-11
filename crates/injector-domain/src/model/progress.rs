@@ -171,14 +171,12 @@ impl OperationState {
         target: ProcessId,
         to: InjectionStage,
     ) -> bool {
-        let skips_all_execution = matches!(
-            (from, to),
-            (InjectionStage::Validating, InjectionStage::Completed)
-        );
+        let skips_execution = matches!(to, InjectionStage::Completed)
+            && from.ordinal() < InjectionStage::CreatingRemoteThread.ordinal();
         current.as_u32() == target.as_u32()
             && !target.is_system_idle()
             && !matches!(from, InjectionStage::Completed | InjectionStage::Failed)
-            && !skips_all_execution
+            && !skips_execution
             && (matches!(to, InjectionStage::Failed) || to.ordinal() > from.ordinal())
     }
 

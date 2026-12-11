@@ -65,13 +65,15 @@ impl PeByteSource for File {
 /// Translates an image RVA into a raw file offset using COFF section headers.
 #[must_use]
 pub(crate) fn rva_to_file_offset(rva: u32, sections: &[SectionMapping]) -> Option<u64> {
+    let rva_u64 = u64::from(rva);
     for sec in sections {
-        let span = sec.virtual_size.max(sec.raw_size);
-        let end = sec.virtual_address.checked_add(span)?;
-        if rva >= sec.virtual_address && rva < end {
-            let delta = rva - sec.virtual_address;
-            if delta < sec.raw_size {
-                return Some(u64::from(sec.raw_ptr) + u64::from(delta));
+        let span = u64::from(sec.virtual_size.max(sec.raw_size));
+        let start = u64::from(sec.virtual_address);
+        let end = start.saturating_add(span);
+        if rva_u64 >= start && rva_u64 < end {
+            let delta = rva_u64 - start;
+            if delta < u64::from(sec.raw_size) {
+                return u64::from(sec.raw_ptr).checked_add(delta);
             }
         }
     }
@@ -168,7 +170,7 @@ fn read_ascii_cstring<S: PeByteSource>(source: &mut S, offset: u64) -> Option<St
     if n == 0 {
         return None;
     }
-    let end = buf[..n].iter().position(|&b| b == 0).unwrap_or(n);
+    let end = buf[..n].iter().position(|&b| b == 0)?;
     if end == 0 {
         return None;
     }
