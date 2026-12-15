@@ -80,7 +80,7 @@ fn render_virtual_rows(
     div().flex_1().w_full().overflow_hidden().p(px(6.0)).child(
         uniform_list("process-scroll-list", shown, move |range, _window, cx| {
             let snap = list_state.read(cx);
-            let selected_pid = snap.selected_pid();
+            let selected_pid = snap.selected_process().map(|p| p.pid);
             range
                 .filter_map(|visible_idx| {
                     let proc_info = snap.filtered_process_at(visible_idx)?;

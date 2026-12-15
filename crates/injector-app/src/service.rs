@@ -70,14 +70,9 @@ impl InjectionService {
             AppCommand::QueryPrivilegeLevel => {
                 handle_query_privilege(&self.deps, &mut self.history, emit);
             }
-            AppCommand::InspectDll { request_id, path } => handle_inspect_dll(
-                &self.deps,
-                &mut self.state,
-                &mut self.history,
-                request_id,
-                &path,
-                emit,
-            ),
+            AppCommand::InspectDll { request_id, path } => {
+                handle_inspect_dll(&self.deps, &mut self.history, request_id, &path, emit);
+            }
             AppCommand::ListModules { request_id, pid } => {
                 handle_list_modules(&self.deps, &mut self.history, request_id, pid, emit);
             }
@@ -178,7 +173,10 @@ impl InjectionService {
         emit(AppEvent::HistoryUpdated(
             self.history.records().iter().cloned().collect(),
         ));
-        emit(AppEvent::InjectionSucceeded(outcome));
+        emit(AppEvent::InjectionSucceeded {
+            request_id: request.request_id,
+            outcome,
+        });
         self.record_log(
             LogLevel::Success,
             Some(InjectionStage::Completed),
@@ -204,7 +202,7 @@ impl InjectionService {
             self.history.records().iter().cloned().collect(),
         ));
         let _ = self.transition(OperationState::Failed, emit);
-        self.emit_failure("inject", None, error, emit);
+        self.emit_failure("inject", request.request_id, error, emit);
     }
 
     fn transition(

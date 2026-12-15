@@ -1,13 +1,16 @@
 //! Pure safe Rust PE Import Table dependency & CLR `ILONLY` flag inspector (zero `unsafe`).
 
 use std::collections::HashSet;
-use std::env;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use injector_domain::model::pe::{DependencyStatus, PeDependency};
+use injector_domain::model::pe::PeDependency;
 use injector_domain::model::process::Architecture;
+
+use crate::pe::dep_resolve::{
+    build_loader_search_dirs, classify_dependency, is_safe_import_dll_name,
+};
 
 /// Hard upper bound on `IMAGE_IMPORT_DESCRIPTOR` entries to prevent `DoS` on crafted PEs.
 pub const MAX_IMPORT_DESCRIPTORS: usize = 512;
@@ -91,7 +94,7 @@ pub(crate) fn inspect_imports_and_clr<S: PeByteSource>(
 ) -> (Vec<PeDependency>, bool) {
     let search_dirs = build_loader_search_dirs(dll_path, arch);
     let dependencies = import_dir
-        .map(|(rva, _size)| parse_import_table(source, rva, sections, &search_dirs))
+        .map(|(rva, size)| parse_import_table(source, rva, size, arch, sections, &search_dirs))
         .unwrap_or_default();
     let is_il_only = clr_dir.is_some_and(|(rva, size)| is_clr_il_only(source, rva, size, sections));
     (dependencies, is_il_only)
@@ -100,18 +103,22 @@ pub(crate) fn inspect_imports_and_clr<S: PeByteSource>(
 fn parse_import_table<S: PeByteSource>(
     source: &mut S,
     import_rva: u32,
+    import_size: u32,
+    arch: Architecture,
     sections: &[SectionMapping],
     search_dirs: &[PathBuf],
 ) -> Vec<PeDependency> {
     let Some(base_offset) = rva_to_file_offset(import_rva, sections) else {
         return Vec::new();
     };
+    let max_by_dir = usize::try_from(import_size).unwrap_or(usize::MAX) / IMPORT_DESCRIPTOR_SIZE;
+    let max_entries = MAX_IMPORT_DESCRIPTORS.min(max_by_dir);
 
     let mut seen = HashSet::new();
     let mut deps = Vec::new();
     let mut desc_buf = [0_u8; IMPORT_DESCRIPTOR_SIZE];
 
-    for idx in 0..MAX_IMPORT_DESCRIPTORS {
+    for idx in 0..max_entries {
         let offset = base_offset.saturating_add(
             u64::try_from(idx.saturating_mul(IMPORT_DESCRIPTOR_SIZE)).unwrap_or(u64::MAX),
         );
@@ -132,9 +139,12 @@ fn parse_import_table<S: PeByteSource>(
         let Some(name) = read_ascii_cstring(source, name_offset) else {
             continue;
         };
+        if !is_safe_import_dll_name(&name) {
+            continue;
+        }
         let key = name.to_ascii_lowercase();
         if seen.insert(key) {
-            let status = classify_dependency(&name, search_dirs);
+            let status = classify_dependency(&name, arch, search_dirs);
             deps.push(PeDependency { name, status });
         }
     }
@@ -181,36 +191,26 @@ fn read_ascii_cstring<S: PeByteSource>(source: &mut S, offset: u64) -> Option<St
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
-fn classify_dependency(name: &str, search_dirs: &[PathBuf]) -> DependencyStatus {
-    let lower = name.to_ascii_lowercase();
-    if lower.starts_with("api-ms-win-") || lower.starts_with("ext-ms-win-") {
-        return DependencyStatus::ApiSet;
-    }
-    if search_dirs.iter().any(|dir| dir.join(name).is_file()) {
-        DependencyStatus::Available
-    } else {
-        DependencyStatus::Missing
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::{SectionMapping, rva_to_file_offset};
 
-fn build_loader_search_dirs(dll_path: &Path, arch: Architecture) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(parent) = dll_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        dirs.push(parent.to_path_buf());
+    #[test]
+    fn rva_to_file_offset_skips_overflowing_section_without_aborting() {
+        let sections = [
+            SectionMapping {
+                virtual_address: 0xFFFF_F000,
+                virtual_size: 0x2000,
+                raw_ptr: 0,
+                raw_size: 0,
+            },
+            SectionMapping {
+                virtual_address: 0x2000,
+                virtual_size: 0x400,
+                raw_ptr: 0x600,
+                raw_size: 0x400,
+            },
+        ];
+        assert_eq!(rva_to_file_offset(0x2100, &sections), Some(0x700));
     }
-    let sys_root =
-        env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-    let sys_sub = if arch == Architecture::X86 && Architecture::host() != Architecture::X86 {
-        "SysWOW64"
-    } else {
-        "System32"
-    };
-    dirs.push(sys_root.join(sys_sub));
-    dirs.push(sys_root);
-    if let Some(path_var) = env::var_os("PATH") {
-        dirs.extend(env::split_paths(&path_var).filter(|p| !p.as_os_str().is_empty()));
-    }
-    dirs
 }

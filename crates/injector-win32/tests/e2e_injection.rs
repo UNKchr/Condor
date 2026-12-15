@@ -34,9 +34,9 @@ impl ProgressSink for RecordingSink {
 
 const EXPECTED_STAGES: &[InjectionStage] = &[
     InjectionStage::OpeningProcess,
+    InjectionStage::ResolvingEntryPoint,
     InjectionStage::AllocatingRemoteMemory,
     InjectionStage::WritingPayload,
-    InjectionStage::ResolvingEntryPoint,
     InjectionStage::CreatingRemoteThread,
     InjectionStage::WaitingForCompletion,
     InjectionStage::CleaningUp,

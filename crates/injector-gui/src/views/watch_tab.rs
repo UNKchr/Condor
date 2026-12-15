@@ -50,7 +50,7 @@ pub fn render_watch_tab(
             selected_name.is_some(),
             is_watching,
         ))
-        .child(render_watch_delay_row(state, settle_ms, cx))
+        .child(render_watch_delay_row(state, settle_ms, is_watching, cx))
         .child(render_watch_status_row(
             active_target.as_deref(),
             shown_dll,
@@ -101,7 +101,12 @@ fn render_watch_input_row(
         }))
 }
 
-fn render_watch_delay_row(state: &Entity<AppState>, active_ms: u64, cx: &App) -> impl IntoElement {
+fn render_watch_delay_row(
+    state: &Entity<AppState>,
+    active_ms: u64,
+    is_watching: bool,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
     h_flex()
         .gap(px(6.0))
@@ -115,7 +120,10 @@ fn render_watch_delay_row(state: &Entity<AppState>, active_ms: u64, cx: &App) ->
         .children(WATCH_DELAY_PRESET_MS.iter().copied().map(|ms| {
             let st = state.clone();
             let id = ElementId::Name(format!("watch-delay-{ms}ms-btn").into());
-            let btn = Button::new(id).xsmall().label(format!("{ms}ms"));
+            let btn = Button::new(id)
+                .xsmall()
+                .label(format!("{ms}ms"))
+                .disabled(is_watching);
             let styled = if ms == active_ms {
                 btn.primary()
             } else {

@@ -111,7 +111,12 @@ pub enum AppEvent {
     /// Fine-grained injection stage event.
     InjectionProgress(InjectionEvent),
     /// Injection completed successfully with module verification details.
-    InjectionSucceeded(InjectionOutcome),
+    InjectionSucceeded {
+        /// Correlation ID copied from [`injector_domain::model::injection::InjectionRequest::request_id`].
+        request_id: Option<u64>,
+        /// Verified injection outcome.
+        outcome: InjectionOutcome,
+    },
     /// An operation failed cleanly with a typed domain error.
     OperationFailed {
         /// Short name of the failed operation (e.g. `"inspect_dll"`, `"inject"`).

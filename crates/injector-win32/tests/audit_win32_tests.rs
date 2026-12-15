@@ -34,7 +34,9 @@ fn build_base_pe64(section_count: u16) -> Vec<u8> {
     b[coff + 18..coff + 20].copy_from_slice(&0x2002_u16.to_le_bytes());
     let opt = coff + 20;
     b[opt..opt + 2].copy_from_slice(&0x020B_u16.to_le_bytes());
-    b[opt + 16..opt + 20].copy_from_slice(&0x1000_u32.to_le_bytes());
+    b[opt + 16..opt + 20].copy_from_slice(&0x2000_u32.to_le_bytes());
+    b[opt + 32..opt + 36].copy_from_slice(&0x1000_u32.to_le_bytes());
+    b[opt + 36..opt + 40].copy_from_slice(&0x200_u32.to_le_bytes());
     b[opt + 56..opt + 60].copy_from_slice(&0x8000_u32.to_le_bytes());
     b[opt + 60..opt + 64].copy_from_slice(&0x400_u32.to_le_bytes());
     b[opt + 68..opt + 70].copy_from_slice(&3_u16.to_le_bytes());
@@ -82,7 +84,15 @@ fn pe_rva_to_file_offset_survives_overflowing_section_zero()
     b[r + 0x140..r + 0x14D].copy_from_slice(b"KERNEL32.dll\0");
     b[r + 0x200 + 16..r + 0x200 + 20].copy_from_slice(&1_u32.to_le_bytes());
 
-    let meta = parse_pe_bytes(Path::new("overflow_sec0.dll"), &b)?;
+    // Overflowing Section 0 (VA=0xFFFF_F000 > SizeOfImage) is rejected as CorruptHeader.
+    assert!(matches!(
+        parse_pe_bytes(Path::new("overflow_sec0.dll"), &b),
+        Err(PeValidationError::CorruptHeader { .. })
+    ));
+
+    // When Section 0 has valid virtual bounds, Section 1 tables parse cleanly.
+    write_sec(&mut b, 0, 0x400, 0x1000, 0, 0);
+    let meta = parse_pe_bytes(Path::new("valid_sec0.dll"), &b)?;
     assert!(meta.is_dotnet_il_only);
     assert_eq!(meta.dependencies.len(), 1);
     assert_eq!(

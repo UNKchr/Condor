@@ -7,10 +7,9 @@ use std::time::Duration;
 use gpui_kit::Context;
 use injector_app::command::AppCommand;
 use injector_app::event::LogLevel;
-use injector_app::watch::WatchConfig;
+use injector_app::watch::{WatchConfig, validate_watch_process_name};
 use injector_domain::model::injection::{InjectionMethod, is_system_critical_module};
-use injector_domain::model::pe::PeSubsystem;
-use injector_domain::model::process::{Architecture, ProcessId};
+use injector_domain::model::process::ProcessId;
 
 use crate::app_state::AppState;
 use crate::state_types::{BottomTab, LogFilter, ModulesLoadState, WatchUiState};
@@ -21,7 +20,7 @@ impl AppState {
         if self.filtered_indices.is_empty() {
             return;
         }
-        let current = self.selected_target.pid().and_then(|pid| {
+        let current = self.selected_process().map(|p| p.pid).and_then(|pid| {
             self.filtered_indices
                 .iter()
                 .position(|&idx| self.processes.get(idx).is_some_and(|p| p.pid == pid))
@@ -38,9 +37,9 @@ impl AppState {
         }
     }
 
-    /// Refreshes loaded modules for the currently selected process.
+    /// Refreshes loaded modules for the currently selected active process.
     pub fn refresh_modules(&mut self, cx: &mut Context<Self>) {
-        if let Some(pid) = self.selected_target.pid() {
+        if let Some(pid) = self.selected_process().map(|p| p.pid) {
             self.request_modules_for(pid);
             cx.notify();
         }
@@ -48,7 +47,10 @@ impl AppState {
 
     /// Requests remote `FreeLibrary` unloading of a module from the selected target process.
     pub fn eject_module(&mut self, base_address: u64, module_name: String, cx: &mut Context<Self>) {
-        if self.operation_state.is_busy() || self.injection_dispatch_pending {
+        if self.eject_in_flight
+            || self.operation_state.is_busy()
+            || self.in_flight_inject_id.is_some()
+        {
             self.push_local_log(
                 LogLevel::Warn,
                 "Cannot eject a module while another operation is in progress.",
@@ -74,12 +76,15 @@ impl AppState {
         }
         let pid = target.pid;
         self.last_error = None;
-        let _ = self.dispatch(AppCommand::EjectModule {
+        self.eject_in_flight = true;
+        if !self.dispatch(AppCommand::EjectModule {
             pid,
             base_address,
             module_name,
             timeout: self.selected_timeout,
-        });
+        }) {
+            self.eject_in_flight = false;
+        }
         cx.notify();
     }
 
@@ -97,7 +102,7 @@ impl AppState {
         self.active_tab = tab;
         if tab == BottomTab::Modules
             && self.loaded_modules.is_empty()
-            && let Some(pid) = self.selected_target.pid()
+            && let Some(pid) = self.selected_process().map(|p| p.pid)
         {
             self.request_modules_for(pid);
         }
@@ -143,6 +148,9 @@ impl AppState {
 
     /// Updates the Watch & Auto-Inject settle delay in milliseconds (clamped `0..=10000`).
     pub fn set_watch_settle_ms(&mut self, millis: u64, cx: &mut Context<Self>) {
+        if matches!(self.watch_state, WatchUiState::Watching(_)) {
+            return;
+        }
         self.watch_settle_ms = millis.min(10_000);
         cx.notify();
     }
@@ -155,52 +163,40 @@ impl AppState {
             cx.notify();
             return;
         }
-        let target = self.watch_name_draft.trim();
         let dll = self.dll_path_text.trim();
-        if target.is_empty() || dll.is_empty() {
-            self.push_local_log(
-                LogLevel::Warn,
-                "Watch requires both a target process name and a payload DLL path.",
-            );
-            cx.notify();
-            return;
-        }
+        let target = match validate_watch_process_name(&self.watch_name_draft) {
+            Ok((trimmed, _)) if !dll.is_empty() => trimmed,
+            Ok(_) => {
+                self.push_local_log(
+                    LogLevel::Warn,
+                    "Watch requires both a target process name and a payload DLL path.",
+                );
+                cx.notify();
+                return;
+            }
+            Err(err) => {
+                self.push_local_log(LogLevel::Warn, format!("Watch blocked: {err}"));
+                cx.notify();
+                return;
+            }
+        };
         if let Some(reason) = self.validate_watch_pe_ready() {
             self.push_local_log(LogLevel::Warn, reason);
             cx.notify();
             return;
         }
         let config = WatchConfig {
-            process_name: target.to_owned(),
+            process_name: target,
             dll_path: PathBuf::from(dll),
             method: InjectionMethod::LoadLibraryW,
             settle_delay: Duration::from_millis(self.watch_settle_ms),
             timeout: self.selected_timeout,
         };
         self.pending_watch_config = Some(config.clone());
-        let _ = self.dispatch(AppCommand::StartWatch(config));
+        if !self.dispatch(AppCommand::StartWatch(config)) {
+            self.pending_watch_config = None;
+        }
         cx.notify();
-    }
-
-    fn validate_watch_pe_ready(&self) -> Option<&'static str> {
-        let Some(pe) = &self.inspected_pe else {
-            return Some("Watch requires an inspected valid DLL before starting.");
-        };
-        if !pe.is_dll {
-            return Some(
-                "Watch blocked: selected PE binary is not a DLL (IMAGE_FILE_DLL missing).",
-            );
-        }
-        if !Architecture::host().can_inject_into(pe.architecture) {
-            return Some("Watch blocked: DLL architecture is unsupported by this host.");
-        }
-        if !matches!(
-            pe.subsystem,
-            PeSubsystem::WindowsGui | PeSubsystem::WindowsCui
-        ) {
-            return Some("Watch blocked: DLL subsystem is unsupported for LoadLibraryW.");
-        }
-        None
     }
 
     pub(crate) fn request_modules_for(&mut self, pid: ProcessId) {

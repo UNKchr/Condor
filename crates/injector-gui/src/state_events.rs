@@ -1,11 +1,14 @@
-//! Incoming worker event handling, log ring-buffer management, and zero-alloc process filtering.
+//! Incoming worker event handling and log ring-buffer management.
 
 use injector_app::event::{AppEvent, LogEntry, LogLevel};
 use injector_domain::error::DomainError;
 use injector_domain::model::process::{Architecture, ProcessId, ProcessInfo};
 
 use crate::app_state::AppState;
-use crate::state_types::{ModulesLoadState, TargetSelection, WatchUiState, format_display_path};
+use crate::state_format::matches_process_filter;
+use crate::state_types::{
+    ModulesLoadState, PeInspectState, TargetSelection, WatchUiState, format_display_path,
+};
 
 const MAX_UI_LOG_ENTRIES: usize = 500;
 
@@ -25,7 +28,8 @@ impl AppState {
                 modules,
             } => self.handle_modules_loaded(request_id, pid, modules),
             AppEvent::ModuleEjected(outcome) => {
-                if self.selected_target.pid() == Some(outcome.target_pid) {
+                self.eject_in_flight = false;
+                if self.selected_process().map(|p| p.pid) == Some(outcome.target_pid) {
                     self.request_modules_for(outcome.target_pid);
                 }
             }
@@ -35,14 +39,12 @@ impl AppState {
             } => self.handle_watch_state(active, target_name),
             AppEvent::WatchTriggered { .. } => self.handle_watch_triggered(),
             AppEvent::HistoryUpdated(records) => self.history = records,
-            AppEvent::StateChanged(next) => {
-                self.operation_state = next;
-                if !next.is_busy() {
-                    self.injection_dispatch_pending = false;
-                }
-            }
+            AppEvent::StateChanged(next) => self.operation_state = next,
             AppEvent::InjectionProgress(_) => {}
-            AppEvent::InjectionSucceeded(outcome) => self.handle_injection_succeeded(outcome),
+            AppEvent::InjectionSucceeded {
+                request_id,
+                outcome,
+            } => self.handle_injection_succeeded(request_id, outcome),
             AppEvent::OperationFailed {
                 context,
                 request_id,
@@ -60,7 +62,7 @@ impl AppState {
     ) {
         if request_id == self.inspect_generation {
             self.dll_path_text = format_display_path(path);
-            self.inspected_pe = Some(metadata);
+            self.pe_inspect_state = PeInspectState::Ready(metadata);
             self.last_error = None;
         }
     }
@@ -96,7 +98,9 @@ impl AppState {
         pid: ProcessId,
         modules: Vec<injector_domain::model::injection::LoadedModule>,
     ) {
-        if request_id == self.modules_generation && self.selected_target.pid() == Some(pid) {
+        if request_id == self.modules_generation
+            && self.selected_process().map(|p| p.pid) == Some(pid)
+        {
             self.modules_state = ModulesLoadState::Idle;
             self.loaded_modules = modules;
         }
@@ -104,13 +108,16 @@ impl AppState {
 
     fn handle_injection_succeeded(
         &mut self,
+        request_id: Option<u64>,
         outcome: injector_domain::model::injection::InjectionOutcome,
     ) {
-        self.injection_dispatch_pending = false;
+        if request_id == self.in_flight_inject_id {
+            self.in_flight_inject_id = None;
+        }
         let pid = outcome.target_pid;
         self.last_outcome = Some(outcome);
         self.last_error = None;
-        if self.selected_target.pid() == Some(pid) {
+        if self.selected_process().map(|p| p.pid) == Some(pid) {
             self.request_modules_for(pid);
         }
     }
@@ -118,14 +125,22 @@ impl AppState {
     fn handle_processes_updated(&mut self, list: Vec<ProcessInfo>) {
         self.refresh_in_flight = false;
         self.processes = list;
-        if let TargetSelection::Active { pid, creation_time } = self.selected_target {
+        if let TargetSelection::Active {
+            pid,
+            creation_time,
+            ref process_name,
+        } = self.selected_target
+        {
             let same_instance = self.processes.iter().find(|p| {
-                p.pid == pid && (creation_time.is_none() || p.creation_time == creation_time)
+                p.pid == pid
+                    && p.creation_time == creation_time
+                    && (process_name.is_empty() || p.name.eq_ignore_ascii_case(process_name))
             });
             if let Some(found) = same_instance {
                 self.selected_target = TargetSelection::Active {
                     pid,
                     creation_time: found.creation_time,
+                    process_name: found.name.clone(),
                 };
             } else {
                 self.selected_target = TargetSelection::Exited { pid, creation_time };
@@ -142,7 +157,7 @@ impl AppState {
         self.filtered_indices.clear();
 
         for (idx, proc_info) in self.processes.iter().enumerate() {
-            if matches_filter(proc_info, query, self.only_compatible_arch, host) {
+            if matches_process_filter(proc_info, query, self.only_compatible_arch, host) {
                 self.filtered_indices.push(idx);
             }
         }
@@ -160,6 +175,7 @@ impl AppState {
     ) {
         if context == "inspect_dll" {
             if request_id == Some(self.inspect_generation) {
+                self.pe_inspect_state = PeInspectState::Failed(error.clone());
                 self.last_error = Some(error);
             }
             return;
@@ -171,11 +187,14 @@ impl AppState {
             }
             return;
         }
-        if context == "refresh_processes" {
-            self.refresh_in_flight = false;
-        }
-        if context == "inject" {
-            self.injection_dispatch_pending = false;
+        match context {
+            "refresh_processes" => self.refresh_in_flight = false,
+            "eject_module" => self.eject_in_flight = false,
+            "start_watch" => self.pending_watch_config = None,
+            "inject" if request_id == self.in_flight_inject_id => {
+                self.in_flight_inject_id = None;
+            }
+            _ => {}
         }
         self.last_error = Some(error);
     }
@@ -187,62 +206,4 @@ impl AppState {
         self.logs.push_back(entry);
         self.log_revision = self.log_revision.wrapping_add(1);
     }
-}
-
-fn matches_filter(
-    proc_info: &ProcessInfo,
-    query: &str,
-    only_compatible_arch: bool,
-    host: Architecture,
-) -> bool {
-    if only_compatible_arch
-        && !proc_info
-            .architecture
-            .is_some_and(|arch| host.can_inject_into(arch))
-    {
-        return false;
-    }
-    if query.is_empty() {
-        return true;
-    }
-    contains_ascii_ignore_case(&proc_info.name, query) || pid_contains_ascii(proc_info.pid, query)
-}
-
-fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() {
-        return true;
-    }
-    if n.len() > h.len() {
-        return false;
-    }
-    h.windows(n.len()).any(|window| {
-        window
-            .iter()
-            .zip(n.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    })
-}
-
-fn pid_contains_ascii(pid: ProcessId, needle: &str) -> bool {
-    let n = needle.as_bytes();
-    if n.is_empty() || n.len() > 10 || !n.iter().all(u8::is_ascii_digit) {
-        return false;
-    }
-
-    let mut digits = [0_u8; 10];
-    let mut start = digits.len();
-    let mut value = pid.as_u32();
-    loop {
-        start -= 1;
-        let rem = u8::try_from(value % 10).unwrap_or(0);
-        digits[start] = b'0' + rem;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    let pid_bytes = &digits[start..];
-    n.len() <= pid_bytes.len() && pid_bytes.windows(n.len()).any(|w| w == n)
 }

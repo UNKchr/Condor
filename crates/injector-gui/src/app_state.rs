@@ -1,7 +1,6 @@
 //! Reactive GPUI [`Entity`] bridging the UI views with `injector-app`.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::{Context, Task};
@@ -13,15 +12,14 @@ use injector_app::watch::WatchConfig;
 use injector_app::worker::AppWorkerHandle;
 use injector_domain::error::DomainError;
 use injector_domain::model::injection::{
-    DEFAULT_INJECTION_TIMEOUT, InjectionMethod, InjectionOutcome, InjectionRequest, LoadedModule,
+    DEFAULT_INJECTION_TIMEOUT, InjectionOutcome, LoadedModule,
 };
-use injector_domain::model::pe::PeMetadata;
 use injector_domain::model::process::{PrivilegeLevel, ProcessId, ProcessInfo};
 use injector_domain::model::progress::OperationState;
 
 use crate::backend::WorkerBridge;
 use crate::state_types::{
-    BottomTab, LogFilter, ModulesLoadState, TargetSelection, WatchUiState, format_display_path,
+    BottomTab, LogFilter, ModulesLoadState, PeInspectState, TargetSelection, WatchUiState,
 };
 
 /// Root reactive UI state synchronized asynchronously from `injector-app`.
@@ -38,9 +36,11 @@ pub struct AppState {
     pub(crate) selected_target: TargetSelection,
     pub(crate) dll_path_text: String,
     pub(crate) inspect_generation: u64,
+    pub(crate) pe_inspect_state: PeInspectState,
     pub(crate) selected_timeout: Duration,
-    pub(crate) injection_dispatch_pending: bool,
-    pub(crate) inspected_pe: Option<PeMetadata>,
+    pub(crate) inject_generation: u64,
+    pub(crate) in_flight_inject_id: Option<u64>,
+    pub(crate) eject_in_flight: bool,
     pub(crate) operation_state: OperationState,
     pub(crate) last_outcome: Option<InjectionOutcome>,
     pub(crate) last_error: Option<DomainError>,
@@ -87,9 +87,11 @@ impl AppState {
             selected_target: TargetSelection::None,
             dll_path_text: String::new(),
             inspect_generation: 0,
+            pe_inspect_state: PeInspectState::Idle,
             selected_timeout: DEFAULT_INJECTION_TIMEOUT,
-            injection_dispatch_pending: false,
-            inspected_pe: None,
+            inject_generation: 0,
+            in_flight_inject_id: None,
+            eject_in_flight: false,
             operation_state: OperationState::Idle,
             last_outcome: None,
             last_error: None,
@@ -154,68 +156,20 @@ impl AppState {
 
     /// Selects a target process by PID and asynchronously loads its modules if accessible.
     pub fn select_process(&mut self, pid: ProcessId, cx: &mut Context<Self>) {
-        let creation_time = self
+        let (creation_time, process_name) = self
             .processes
             .iter()
             .find(|p| p.pid == pid)
-            .and_then(|p| p.creation_time);
-        let changed = self.selected_target != TargetSelection::Active { pid, creation_time };
-        self.selected_target = TargetSelection::Active { pid, creation_time };
+            .map_or((None, String::new()), |p| (p.creation_time, p.name.clone()));
+        let next = TargetSelection::Active {
+            pid,
+            creation_time,
+            process_name,
+        };
+        let changed = self.selected_target != next;
+        self.selected_target = next;
         if changed {
             self.request_modules_for(pid);
-        }
-        cx.notify();
-    }
-
-    /// Synchronizes live text edits from the DLL input, invalidating stale in-flight inspections.
-    pub fn update_dll_path_draft(&mut self, draft: String, cx: &mut Context<Self>) {
-        if self.dll_path_text == draft {
-            return;
-        }
-        self.inspect_generation = self.inspect_generation.wrapping_add(1);
-        self.dll_path_text = draft;
-        self.inspected_pe = None;
-        self.last_error = None;
-        cx.notify();
-    }
-
-    /// Updates the candidate DLL path and triggers correlated PE inspection on the worker.
-    pub fn set_dll_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.inspect_generation = self.inspect_generation.wrapping_add(1);
-        self.dll_path_text = format_display_path(&path);
-        self.inspected_pe = None;
-        self.last_error = None;
-        if !path.as_os_str().is_empty() {
-            let request_id = self.inspect_generation;
-            let _ = self.dispatch(AppCommand::InspectDll { request_id, path });
-        }
-        cx.notify();
-    }
-
-    /// Triggers DLL injection with the configured timeout if ready and idle.
-    pub fn trigger_inject(&mut self, cx: &mut Context<Self>) {
-        if self.injection_dispatch_pending || self.operation_state.is_busy() {
-            return;
-        }
-        let Some(pid) = self.selected_target.pid() else {
-            self.push_local_log(LogLevel::Warn, "Select a target process before injecting.");
-            cx.notify();
-            return;
-        };
-        let trimmed = self.dll_path_text.trim();
-        if trimmed.is_empty() {
-            self.push_local_log(LogLevel::Warn, "Select a DLL file before injecting.");
-            cx.notify();
-            return;
-        }
-
-        self.last_error = None;
-        self.injection_dispatch_pending = true;
-        let mut request =
-            InjectionRequest::new(pid, PathBuf::from(trimmed), InjectionMethod::LoadLibraryW);
-        request.timeout = self.selected_timeout;
-        if !self.dispatch(AppCommand::Inject(request)) {
-            self.injection_dispatch_pending = false;
         }
         cx.notify();
     }

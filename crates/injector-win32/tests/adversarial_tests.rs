@@ -54,11 +54,23 @@ fn build_synthetic_pe(
 
     let opt = coff + 20;
     buf[opt..opt + 2].copy_from_slice(&0x020B_u16.to_le_bytes());
+    buf[opt + 32..opt + 36].copy_from_slice(&0x1000_u32.to_le_bytes());
+    buf[opt + 36..opt + 40].copy_from_slice(&0x200_u32.to_le_bytes());
     buf[opt + 56..opt + 60].copy_from_slice(&image_size.to_le_bytes());
     let hdr_u32 = u32::try_from(size_of_headers).unwrap_or(0);
     buf[opt + 60..opt + 64].copy_from_slice(&hdr_u32.to_le_bytes());
     buf[opt + 68..opt + 70].copy_from_slice(&subsystem.to_le_bytes());
     buf[opt + 108..opt + 112].copy_from_slice(&num_rva_and_sizes.to_le_bytes());
+
+    let first_va = (hdr_u32.saturating_add(0xFFF)) & !0xFFF;
+    if section_count > 0 && image_size > first_va {
+        for idx in 0..usize::from(section_count) {
+            let sec = opt + opt_size + idx * 40;
+            let va = first_va.saturating_add(u32::try_from(idx * 0x1000).unwrap_or(0));
+            buf[sec + 8..sec + 12].copy_from_slice(&0x1000_u32.to_le_bytes());
+            buf[sec + 12..sec + 16].copy_from_slice(&va.to_le_bytes());
+        }
+    }
     buf
 }
 

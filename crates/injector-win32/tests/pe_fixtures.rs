@@ -47,6 +47,8 @@ fn build_synthetic_pe(spec: &SyntheticPeSpec) -> Vec<u8> {
     let opt = coff + 20;
     buf[opt..opt + 2].copy_from_slice(&spec.opt_magic.to_le_bytes());
     buf[opt + 16..opt + 20].copy_from_slice(&0x1000_u32.to_le_bytes());
+    buf[opt + 32..opt + 36].copy_from_slice(&0x1000_u32.to_le_bytes());
+    buf[opt + 36..opt + 40].copy_from_slice(&0x200_u32.to_le_bytes());
     buf[opt + 56..opt + 60].copy_from_slice(&0x8000_u32.to_le_bytes());
     let hdr_u32 = u32::try_from(size_of_headers).unwrap_or(0);
     buf[opt + 60..opt + 64].copy_from_slice(&hdr_u32.to_le_bytes());
@@ -60,6 +62,13 @@ fn build_synthetic_pe(spec: &SyntheticPeSpec) -> Vec<u8> {
         let clr_off = opt + data_dir_off + 14 * 8;
         buf[clr_off..clr_off + 4].copy_from_slice(&0x2008_u32.to_le_bytes());
         buf[clr_off + 4..clr_off + 8].copy_from_slice(&0x48_u32.to_le_bytes());
+    }
+
+    for idx in 0..usize::from(section_count) {
+        let header_off = opt + opt_size + idx * 40;
+        let va = u32::try_from((idx + 1) * 0x1000).unwrap_or(0x1000);
+        buf[header_off + 8..header_off + 12].copy_from_slice(&0x1000_u32.to_le_bytes());
+        buf[header_off + 12..header_off + 16].copy_from_slice(&va.to_le_bytes());
     }
 
     buf
@@ -214,13 +223,13 @@ fn parses_synthetic_import_table_and_clr_il_only_flags() -> Result<(), PeValidat
     bytes[imp_dir..imp_dir + 4].copy_from_slice(&0x2100_u32.to_le_bytes());
     bytes[imp_dir + 4..imp_dir + 8].copy_from_slice(&0x80_u32.to_le_bytes());
 
-    // Populate first COFF section header (.rdata) covering RVA 0x2000..0x2400 -> raw rdata_raw.
-    let sec0 = opt + 240;
-    bytes[sec0 + 8..sec0 + 12].copy_from_slice(&rdata_size.to_le_bytes());
-    bytes[sec0 + 12..sec0 + 16].copy_from_slice(&rdata_rva.to_le_bytes());
-    bytes[sec0 + 16..sec0 + 20].copy_from_slice(&rdata_size.to_le_bytes());
+    // Populate second COFF section header (.rdata) covering RVA 0x2000..0x2400 -> raw rdata_raw.
+    let sec1 = opt + 240 + 40;
+    bytes[sec1 + 8..sec1 + 12].copy_from_slice(&rdata_size.to_le_bytes());
+    bytes[sec1 + 12..sec1 + 16].copy_from_slice(&rdata_rva.to_le_bytes());
+    bytes[sec1 + 16..sec1 + 20].copy_from_slice(&rdata_size.to_le_bytes());
     let raw_u32 = u32::try_from(rdata_raw).unwrap_or(0);
-    bytes[sec0 + 20..sec0 + 24].copy_from_slice(&raw_u32.to_le_bytes());
+    bytes[sec1 + 20..sec1 + 24].copy_from_slice(&raw_u32.to_le_bytes());
 
     // Write CLR header at RVA 0x2008 with COMIMAGE_FLAGS_ILONLY (0x1) at +16.
     bytes[rdata_raw + 0x08 + 16..rdata_raw + 0x08 + 20].copy_from_slice(&1_u32.to_le_bytes());
@@ -267,13 +276,13 @@ fn parses_synthetic_pe32_export_table_direct_and_forwarded()
     bytes[opt + 96..opt + 100].copy_from_slice(&0x2000_u32.to_le_bytes());
     bytes[opt + 100..opt + 104].copy_from_slice(&0x200_u32.to_le_bytes());
 
-    // Section 0 covers RVA 0x2000..0x2400 -> raw rdata_raw.
-    let sec0 = opt + 224;
+    // Section 1 covers RVA 0x2000..0x2400 -> raw rdata_raw (Section 0 remains at 0x1000).
+    let sec1 = opt + 224 + 40;
     let raw_u32 = u32::try_from(rdata_raw).unwrap_or(0);
-    bytes[sec0 + 8..sec0 + 12].copy_from_slice(&0x400_u32.to_le_bytes());
-    bytes[sec0 + 12..sec0 + 16].copy_from_slice(&0x2000_u32.to_le_bytes());
-    bytes[sec0 + 16..sec0 + 20].copy_from_slice(&0x400_u32.to_le_bytes());
-    bytes[sec0 + 20..sec0 + 24].copy_from_slice(&raw_u32.to_le_bytes());
+    bytes[sec1 + 8..sec1 + 12].copy_from_slice(&0x400_u32.to_le_bytes());
+    bytes[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000_u32.to_le_bytes());
+    bytes[sec1 + 16..sec1 + 20].copy_from_slice(&0x400_u32.to_le_bytes());
+    bytes[sec1 + 20..sec1 + 24].copy_from_slice(&raw_u32.to_le_bytes());
 
     populate_synthetic_exports(&mut bytes, rdata_raw);
 

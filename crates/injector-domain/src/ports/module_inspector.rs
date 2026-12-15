@@ -8,10 +8,30 @@ use crate::model::injection::{EjectOutcome, LoadedModule};
 use crate::model::process::ProcessId;
 use crate::ports::handle::ProcessOpener;
 
+/// Tri-state result for probing whether a specific DLL is currently mapped in a target process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleLookup {
+    /// Confirmed loaded at the given 64-bit base address (`HMODULE`).
+    Loaded(u64),
+    /// Process module enumeration succeeded and confirmed the DLL is NOT loaded.
+    NotLoaded,
+    /// Module enumeration was unavailable or denied (e.g. insufficient `VM_READ` privileges).
+    Unavailable,
+}
+
 /// Port for inspecting modules loaded inside a target process.
 pub trait ModuleInspector: Send + Sync {
     /// Returns the base address of `dll_path` inside `pid` if currently loaded and observable.
     fn find_module_base(&self, pid: ProcessId, dll_path: &Path) -> Option<u64>;
+
+    /// Tri-state lookup distinguishing confirmed absence (`NotLoaded`) from permission/query failure
+    /// (`Unavailable`). Defaults to mapping `find_module_base` into `Loaded` / `Unavailable`.
+    fn lookup_module(&self, pid: ProcessId, dll_path: &Path) -> ModuleLookup {
+        match self.find_module_base(pid, dll_path) {
+            Some(base) => ModuleLookup::Loaded(base),
+            None => ModuleLookup::Unavailable,
+        }
+    }
 
     /// Enumerates loaded modules inside `pid`.
     ///

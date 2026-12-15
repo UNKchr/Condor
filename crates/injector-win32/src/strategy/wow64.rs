@@ -113,17 +113,22 @@ fn translate_wow64_system_path(reported: &Path) -> PathBuf {
     reported.to_path_buf()
 }
 
-/// Validates that `remote_addr` fits inside the 32-bit `WoW64` user address space (`<= u32::MAX`).
+/// Validates that the entire `[remote_addr, remote_addr + size)` buffer fits inside the 32-bit
+/// `WoW64` user address space (`<= 4 GiB`).
 ///
 /// # Errors
 ///
-/// Returns [`DomainError::RemoteAllocationFailed`] if the remote buffer exceeds 4 GiB.
+/// Returns [`DomainError::RemoteAllocationFailed`] if the remote buffer is null, empty, overflows,
+/// or straddles the 4 GiB boundary.
 pub(crate) fn ensure_wow64_pointer(
     pid: ProcessId,
     remote_addr: usize,
     size: usize,
 ) -> Result<(), DomainError> {
-    if remote_addr == 0 || u32::try_from(remote_addr).is_err() {
+    let end = u64::try_from(remote_addr)
+        .ok()
+        .and_then(|start| start.checked_add(u64::try_from(size).ok()?));
+    if remote_addr == 0 || size == 0 || end.is_none_or(|e| e > u64::from(u32::MAX) + 1) {
         return Err(DomainError::RemoteAllocationFailed { pid, size, code: 0 });
     }
     Ok(())

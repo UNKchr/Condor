@@ -19,12 +19,14 @@ pub fn render_event_log(
     scroll_handle: &UniformListScrollHandle,
     cx: &App,
 ) -> impl IntoElement {
-    let theme = cx.theme();
-    let (count, active_filter) = {
+    let (total_count, filtered_count, active_filter) = {
         let snap = state.read(cx);
-        (snap.filtered_logs().len(), snap.log_filter())
+        (
+            snap.log_count(),
+            snap.filtered_logs().len(),
+            snap.log_filter(),
+        )
     };
-    let log_state = state.clone();
 
     v_flex()
         .id("event-log-panel")
@@ -33,31 +35,41 @@ pub fn render_event_log(
         .w_full()
         .min_h(px(140.0))
         .gap(px(8.0))
-        .child(render_log_toolbar(state, count, active_filter))
+        .child(render_log_toolbar(state, total_count, active_filter))
+        .child(render_log_list(state, filtered_count, scroll_handle, cx))
+}
+
+fn render_log_list(
+    state: &Entity<AppState>,
+    filtered_count: usize,
+    scroll_handle: &UniformListScrollHandle,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let log_state = state.clone();
+    div()
+        .flex_1()
+        .w_full()
+        .overflow_hidden()
+        .p(px(8.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.muted)
         .child(
-            div()
-                .flex_1()
-                .w_full()
-                .overflow_hidden()
-                .p(px(8.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.muted)
-                .child(
-                    uniform_list("event-log-scroll", count, move |range, _window, cx| {
-                        let snap = log_state.read(cx);
-                        let filtered = snap.filtered_logs();
-                        range
-                            .filter_map(|idx| {
-                                let entry = filtered.get(idx)?;
-                                Some(render_log_row(idx, entry, cx))
-                            })
-                            .collect()
-                    })
-                    .track_scroll(scroll_handle)
-                    .size_full(),
-                ),
+            uniform_list(
+                "event-log-scroll",
+                filtered_count,
+                move |range, _window, cx| {
+                    let snap = log_state.read(cx);
+                    let filtered = snap.filtered_logs();
+                    range
+                        .filter_map(|idx| Some(render_log_row(idx, filtered.get(idx)?, cx)))
+                        .collect()
+                },
+            )
+            .track_scroll(scroll_handle)
+            .size_full(),
         )
 }
 

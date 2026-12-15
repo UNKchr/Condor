@@ -6,7 +6,7 @@ use std::time::Duration;
 use injector_domain::error::DomainError;
 use injector_domain::model::injection::{EjectOutcome, LoadedModule};
 use injector_domain::model::process::ProcessId;
-use injector_domain::model::progress::{InjectionStage, OperationState};
+use injector_domain::validation::validate_eject_request;
 
 use crate::deps::ServiceDependencies;
 use crate::event::{AppEvent, LogEntry, LogLevel};
@@ -121,6 +121,7 @@ fn run_eject_module(
     module_name: &str,
     timeout: Duration,
 ) -> Result<EjectOutcome, DomainError> {
+    validate_eject_request(deps.validation_ctx, pid, base_address, module_name, timeout)?;
     let target = deps
         .enumerator
         .find_by_pid(pid)?
@@ -149,24 +150,20 @@ fn emit_module_failure(
         request_id,
         error,
     });
-    let entry = LogEntry::now(LogLevel::Error, Some(InjectionStage::Failed), message);
+    let entry = LogEntry::now(LogLevel::Error, None, message);
     history.push_log(entry.clone());
     emit(AppEvent::Log(entry));
 }
 
-/// Inspects PE headers/imports/hash for `path`, managing the `Inspecting` workflow state.
+/// Inspects PE headers/imports/hash for `path` as a pure read-only query without mutating
+/// transactional injection [`injector_domain::model::progress::OperationState`].
 pub(crate) fn handle_inspect_dll(
     deps: &ServiceDependencies,
-    state: &mut OperationState,
     history: &mut EventHistory,
     request_id: u64,
     path: &Path,
     emit: &mut impl FnMut(AppEvent),
 ) {
-    if let Err(err) = transition_state(state, OperationState::Inspecting, emit) {
-        emit_module_failure("inspect_dll", Some(request_id), err, history, emit);
-        return;
-    }
     match run_dll_inspection(deps, path) {
         Ok((canonical, metadata)) => {
             let msg = format_inspection_summary(&canonical, &metadata);
@@ -179,24 +176,11 @@ pub(crate) fn handle_inspect_dll(
             let entry = LogEntry::now(LogLevel::Info, None, msg);
             history.push_log(entry.clone());
             emit(AppEvent::Log(entry));
-            let _ = transition_state(state, OperationState::Idle, emit);
         }
         Err(error) => {
-            let _ = transition_state(state, OperationState::Failed, emit);
             emit_module_failure("inspect_dll", Some(request_id), error, history, emit);
         }
     }
-}
-
-fn transition_state(
-    state: &mut OperationState,
-    next: OperationState,
-    emit: &mut impl FnMut(AppEvent),
-) -> Result<(), DomainError> {
-    let updated = state.transition_to(next)?;
-    *state = updated;
-    emit(AppEvent::StateChanged(updated));
-    Ok(())
 }
 
 fn format_eject_summary(outcome: &EjectOutcome) -> String {

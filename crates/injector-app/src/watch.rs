@@ -1,5 +1,7 @@
 //! Non-blocking Watch & Auto-Inject state machine for process-name monitoring.
 
+mod controller;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -7,15 +9,16 @@ use std::time::{Duration, Instant};
 use injector_domain::error::DomainError;
 use injector_domain::model::injection::{InjectionMethod, InjectionRequest};
 use injector_domain::model::process::{ProcessId, ProcessInfo};
-use injector_domain::model::progress::InjectionStage;
-use injector_domain::validation::{validate_raw_path_hygiene, validate_timeout};
+use injector_domain::validation::{ValidationContext, validate_raw_path_hygiene, validate_timeout};
 
-use crate::deps::ServiceDependencies;
-use crate::event::{AppEvent, LogEntry, LogLevel};
-use crate::history::EventHistory;
+use controller::matches_target_name;
+pub use controller::validate_watch_process_name;
+pub(crate) use controller::{activate_watch, deactivate_watch, poll_watch_trigger};
 
 /// Maximum permitted settle delay before auto-injecting a newly detected target.
 pub const MAX_WATCH_SETTLE_DELAY: Duration = Duration::from_secs(10);
+
+const KERNEL_SYSTEM_PID: u32 = 4;
 
 /// Configuration for an active Watch & Auto-Inject session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +45,7 @@ pub struct WatchSession {
     normalized_target: String,
     triggered: HashSet<(ProcessId, Option<u64>)>,
     pending: Option<PendingMatch>,
+    last_poll_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,23 +70,17 @@ impl WatchSession {
     /// Returns [`DomainError::InvalidTargetProcess`], [`DomainError::InvalidDllPath`], or
     /// [`DomainError::InvalidTimeout`] if any watch configuration invariant fails.
     pub fn try_start(mut config: WatchConfig) -> Result<Self, DomainError> {
-        let trimmed = config.process_name.trim().to_owned();
-        if trimmed.is_empty() {
-            return Err(DomainError::InvalidTargetProcess {
-                pid: ProcessId::from_raw(0),
-                reason: "watch target process name must not be empty",
-            });
-        }
+        let (trimmed, normalized_target) = validate_watch_process_name(&config.process_name)?;
         validate_raw_path_hygiene(&config.dll_path)?;
         validate_timeout(config.timeout)?;
-        config.process_name.clone_from(&trimmed);
+        config.process_name = trimmed;
         config.settle_delay = config.settle_delay.min(MAX_WATCH_SETTLE_DELAY);
-        let normalized_target = normalize_process_name(&trimmed);
         Ok(Self {
             config,
             normalized_target,
             triggered: HashSet::new(),
             pending: None,
+            last_poll_error: None,
         })
     }
 
@@ -93,9 +91,28 @@ impl WatchSession {
     }
 
     /// Evaluates `processes` at `now`, returning a [`WatchTrigger`] once a new matching,
-    /// injectable process instance (verified by PID, name, and `creation_time`) satisfies
-    /// `settle_delay`.
+    /// injectable process instance satisfies `settle_delay`.
     pub fn poll(&mut self, processes: &[ProcessInfo], now: Instant) -> Option<WatchTrigger> {
+        self.poll_filtered(processes, now, None)
+    }
+
+    /// Evaluates `processes` at `now` while excluding the injector's own PID and incompatible
+    /// architectures described by `ctx`.
+    pub fn poll_with_context(
+        &mut self,
+        processes: &[ProcessInfo],
+        now: Instant,
+        ctx: ValidationContext,
+    ) -> Option<WatchTrigger> {
+        self.poll_filtered(processes, now, Some(ctx))
+    }
+
+    fn poll_filtered(
+        &mut self,
+        processes: &[ProcessInfo],
+        now: Instant,
+        ctx: Option<ValidationContext>,
+    ) -> Option<WatchTrigger> {
         self.triggered.retain(|&(pid, ct)| {
             processes
                 .iter()
@@ -106,29 +123,29 @@ impl WatchSession {
             let same = processes.iter().any(|p| {
                 p.pid == pending.pid
                     && p.creation_time == pending.creation_time
-                    && p.accessible
-                    && p.injectable
-                    && matches_target_name(&p.name, &self.normalized_target)
+                    && is_watch_candidate(p, &self.normalized_target, ctx)
             });
             if !same {
                 self.pending = None;
             } else if now >= pending.ready_at {
                 self.pending = None;
                 self.triggered.insert((pending.pid, pending.creation_time));
-                return Some(self.build_trigger(pending.pid, pending.name));
+                return Some(self.build_trigger(pending.pid, pending.creation_time, pending.name));
             } else {
                 return None;
             }
         }
         let matched = processes.iter().find(|p| {
-            p.accessible
-                && p.injectable
-                && !self.triggered.contains(&(p.pid, p.creation_time))
-                && matches_target_name(&p.name, &self.normalized_target)
+            !self.triggered.contains(&(p.pid, p.creation_time))
+                && is_watch_candidate(p, &self.normalized_target, ctx)
         })?;
         if self.config.settle_delay.is_zero() {
             self.triggered.insert((matched.pid, matched.creation_time));
-            return Some(self.build_trigger(matched.pid, matched.name.clone()));
+            return Some(self.build_trigger(
+                matched.pid,
+                matched.creation_time,
+                matched.name.clone(),
+            ));
         }
         self.pending = Some(PendingMatch {
             pid: matched.pid,
@@ -139,12 +156,31 @@ impl WatchSession {
         None
     }
 
-    fn build_trigger(&self, pid: ProcessId, process_name: String) -> WatchTrigger {
+    pub(super) fn clear_poll_error(&mut self) {
+        self.last_poll_error = None;
+    }
+
+    pub(super) fn record_poll_error(&mut self, error_text: &str) -> bool {
+        if self.last_poll_error.as_deref() == Some(error_text) {
+            return false;
+        }
+        self.last_poll_error = Some(error_text.to_owned());
+        true
+    }
+
+    fn build_trigger(
+        &self,
+        pid: ProcessId,
+        creation_time: Option<u64>,
+        process_name: String,
+    ) -> WatchTrigger {
         WatchTrigger {
             pid,
             process_name,
             request: InjectionRequest {
                 target_pid: pid,
+                expected_creation_time: creation_time,
+                request_id: None,
                 dll_path: self.config.dll_path.clone(),
                 method: self.config.method,
                 timeout: self.config.timeout,
@@ -153,92 +189,25 @@ impl WatchSession {
     }
 }
 
-fn normalize_process_name(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
-}
-
-fn matches_target_name(candidate: &str, normalized_target: &str) -> bool {
-    normalize_process_name(candidate) == normalized_target
-}
-
-pub(crate) fn activate_watch(
-    slot: &mut Option<WatchSession>,
-    config: WatchConfig,
-    history: &mut EventHistory,
-    emit: &mut impl FnMut(AppEvent),
-) {
-    let session = match WatchSession::try_start(config) {
-        Ok(session) => session,
-        Err(error) => {
-            let msg = format!("[start_watch] {error}");
-            emit(AppEvent::OperationFailed {
-                context: "start_watch",
-                request_id: None,
-                error,
-            });
-            let entry = LogEntry::now(LogLevel::Error, Some(InjectionStage::Failed), msg);
-            history.push_log(entry.clone());
-            emit(AppEvent::Log(entry));
-            return;
-        }
-    };
-    let name = session.target_name().to_owned();
-    *slot = Some(session);
-    emit(AppEvent::WatchStateChanged {
-        active: true,
-        target_name: Some(name.clone()),
-    });
-    push_watch_log(
-        history,
-        LogLevel::Info,
-        format!("Started Watch for '{name}'"),
-        emit,
-    );
-}
-
-pub(crate) fn deactivate_watch(
-    slot: &mut Option<WatchSession>,
-    history: &mut EventHistory,
-    emit: &mut impl FnMut(AppEvent),
-) {
-    if slot.take().is_some() {
-        emit(AppEvent::WatchStateChanged {
-            active: false,
-            target_name: None,
-        });
-        push_watch_log(history, LogLevel::Info, String::from("Stopped Watch"), emit);
+fn is_watch_candidate(
+    proc_info: &ProcessInfo,
+    normalized_target: &str,
+    ctx: Option<ValidationContext>,
+) -> bool {
+    if proc_info.pid.is_system_idle() || proc_info.pid.as_u32() == KERNEL_SYSTEM_PID {
+        return false;
     }
-}
-
-pub(crate) fn poll_watch_trigger(
-    slot: &mut Option<WatchSession>,
-    deps: &ServiceDependencies,
-    history: &mut EventHistory,
-    emit: &mut impl FnMut(AppEvent),
-) -> Option<InjectionRequest> {
-    let session = slot.as_mut()?;
-    let processes = deps.enumerator.list_processes().ok()?;
-    let matched = session.poll(&processes, Instant::now())?;
-    let msg = format!(
-        "Watch detected '{}' (PID {}); triggering auto-injection",
-        matched.process_name, matched.pid
-    );
-    emit(AppEvent::WatchTriggered {
-        pid: matched.pid,
-        process_name: matched.process_name,
-    });
-    push_watch_log(history, LogLevel::Info, msg, emit);
-    Some(matched.request)
-}
-
-fn push_watch_log(
-    history: &mut EventHistory,
-    level: LogLevel,
-    message: String,
-    emit: &mut impl FnMut(AppEvent),
-) {
-    let entry = LogEntry::now(level, None, message);
-    history.push_log(entry.clone());
-    emit(AppEvent::Log(entry));
+    if let Some(c) = ctx
+        && (proc_info.pid == c.injector_pid
+            || !proc_info
+                .architecture
+                .is_none_or(|arch| c.injector_arch.can_inject_into(arch)))
+    {
+        return false;
+    }
+    !normalized_target.is_empty()
+        && proc_info.accessible
+        && proc_info.injectable
+        && !proc_info.name.trim().is_empty()
+        && matches_target_name(&proc_info.name, normalized_target)
 }

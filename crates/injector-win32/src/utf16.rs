@@ -151,7 +151,26 @@ fn is_complete_unc_tail(rest: &[u16]) -> bool {
         .iter()
         .position(|&unit| unit == u16::from(b'\\'))
         .unwrap_or(share_and_rest.len());
-    !server.is_empty() && share_end > 0
+    let share = &share_and_rest[..share_end];
+    is_valid_unc_wide_segment(server) && is_valid_unc_wide_segment(share)
+}
+
+fn is_valid_unc_wide_segment(seg: &[u16]) -> bool {
+    if seg.is_empty()
+        || seg == [u16::from(b'.')]
+        || seg == [u16::from(b'.'), u16::from(b'.')]
+        || seg == [u16::from(b'?')]
+    {
+        return false;
+    }
+    if matches!(seg.last().copied(), Some(u) if u == u16::from(b' ') || u == u16::from(b'.')) {
+        return false;
+    }
+    !seg.iter().any(|&unit| {
+        unit < 0x20
+            || u8::try_from(unit)
+                .is_ok_and(|ch| matches!(ch, b'<' | b'>' | b'"' | b'|' | b'?' | b'*' | b':' | b'/'))
+    })
 }
 
 fn is_drive_prefix(rest: &[u16]) -> bool {

@@ -116,8 +116,8 @@ fn execute_remote_load(
 ) -> Result<u32, DomainError> {
     let pid = request.target_pid();
     let is_wow64 = request.architecture().is_wow64_from(Architecture::host());
-    let mut remote_mem = write_remote_path(handle, pid, wide_bytes, is_wow64, sink)?;
     let load_library_addr = resolve_load_entry(pid, request.architecture(), is_wow64, sink)?;
+    let mut remote_mem = write_remote_path(handle, pid, wide_bytes, is_wow64, sink)?;
 
     emit(
         sink,

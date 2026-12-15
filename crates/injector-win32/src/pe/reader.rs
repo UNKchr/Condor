@@ -1,9 +1,7 @@
-//! Bounds-checked little-endian binary readers, PE constants, and section checks (zero `unsafe`).
+//! Bounds-checked little-endian binary readers, PE constants, and optional header checks.
 
 use injector_domain::model::pe::{PeFormat, PeValidationError};
 use injector_domain::model::process::Architecture;
-
-use crate::pe::imports::SectionMapping;
 
 pub(super) const DOS_HEADER_SIZE: usize = 64;
 pub(super) const DOS_MAGIC: u16 = 0x5A4D;
@@ -22,8 +20,14 @@ pub(super) const IMPORT_DIRECTORY_INDEX: usize = 1;
 pub(super) const CLR_DIRECTORY_INDEX: usize = 14;
 pub(super) const DATA_DIRECTORY_ENTRY_SIZE: usize = 8;
 
+const PAGE_SIZE: u32 = 0x1000;
+const MIN_FILE_ALIGNMENT: u32 = 0x200;
+const MAX_FILE_ALIGNMENT: u32 = 0x1_0000;
+
 pub(super) struct OptionalInvariantCheck {
     pub(super) entry_point_rva: u32,
+    pub(super) section_alignment: u32,
+    pub(super) file_alignment: u32,
     pub(super) image_size: u32,
     pub(super) size_of_headers: u32,
     pub(super) min_headers_bytes: u64,
@@ -86,6 +90,7 @@ pub(super) const fn validate_arch_format_match(
 pub(super) fn validate_optional_invariants(
     check: &OptionalInvariantCheck,
 ) -> Result<(), PeValidationError> {
+    validate_alignments(check.section_alignment, check.file_alignment)?;
     if check.image_size == 0 {
         return Err(PeValidationError::CorruptHeader {
             reason: "SizeOfImage is zero",
@@ -107,6 +112,39 @@ pub(super) fn validate_optional_invariants(
         });
     }
     validate_header_size_bounds(check)
+}
+
+const fn validate_alignments(
+    section_alignment: u32,
+    file_alignment: u32,
+) -> Result<(), PeValidationError> {
+    if section_alignment == 0 || !section_alignment.is_power_of_two() {
+        return Err(PeValidationError::CorruptHeader {
+            reason: "SectionAlignment must be a non-zero power of two",
+        });
+    }
+    if file_alignment == 0 || !file_alignment.is_power_of_two() {
+        return Err(PeValidationError::CorruptHeader {
+            reason: "FileAlignment must be a non-zero power of two",
+        });
+    }
+    if section_alignment < file_alignment {
+        return Err(PeValidationError::CorruptHeader {
+            reason: "SectionAlignment is smaller than FileAlignment",
+        });
+    }
+    if section_alignment >= PAGE_SIZE {
+        if file_alignment < MIN_FILE_ALIGNMENT || file_alignment > MAX_FILE_ALIGNMENT {
+            return Err(PeValidationError::CorruptHeader {
+                reason: "FileAlignment must be between 512 and 65536 bytes",
+            });
+        }
+    } else if file_alignment != section_alignment {
+        return Err(PeValidationError::CorruptHeader {
+            reason: "FileAlignment must equal SectionAlignment when SectionAlignment < 4096",
+        });
+    }
+    Ok(())
 }
 
 fn validate_header_size_bounds(check: &OptionalInvariantCheck) -> Result<(), PeValidationError> {
@@ -143,79 +181,6 @@ fn validate_header_size_bounds(check: &OptionalInvariantCheck) -> Result<(), PeV
     Ok(())
 }
 
-pub(super) fn validate_section_table(
-    nt_bytes: &[u8],
-    table_offset: usize,
-    section_count: u16,
-    size_of_headers: u32,
-    file_size: u64,
-) -> Result<Vec<SectionMapping>, PeValidationError> {
-    let table_len = usize::from(section_count)
-        .checked_mul(SECTION_HEADER_SIZE)
-        .ok_or(PeValidationError::TruncatedHeader {
-            section: "section table",
-        })?;
-    let table_end =
-        table_offset
-            .checked_add(table_len)
-            .ok_or(PeValidationError::TruncatedHeader {
-                section: "section table",
-            })?;
-    if table_end > nt_bytes.len() {
-        return Err(PeValidationError::TruncatedHeader {
-            section: "section table",
-        });
-    }
-
-    let mut sections = Vec::with_capacity(usize::from(section_count));
-    for idx in 0..usize::from(section_count) {
-        let entry = table_offset + idx * SECTION_HEADER_SIZE;
-        sections.push(parse_section_entry(
-            nt_bytes,
-            entry,
-            size_of_headers,
-            file_size,
-        )?);
-    }
-    Ok(sections)
-}
-
-fn parse_section_entry(
-    nt_bytes: &[u8],
-    entry: usize,
-    size_of_headers: u32,
-    file_size: u64,
-) -> Result<SectionMapping, PeValidationError> {
-    let virtual_size = read_u32(nt_bytes, entry + 8, "section VirtualSize")?;
-    let virtual_address = read_u32(nt_bytes, entry + 12, "section VirtualAddress")?;
-    let raw_size = read_u32(nt_bytes, entry + 16, "section SizeOfRawData")?;
-    let raw_ptr = read_u32(nt_bytes, entry + 20, "section PointerToRawData")?;
-    if raw_size > 0 {
-        if raw_ptr == 0 {
-            return Err(PeValidationError::CorruptHeader {
-                reason: "section with SizeOfRawData > 0 has PointerToRawData == 0",
-            });
-        }
-        if raw_ptr < size_of_headers {
-            return Err(PeValidationError::CorruptHeader {
-                reason: "section PointerToRawData overlaps PE headers",
-            });
-        }
-        let end = u64::from(raw_ptr).checked_add(u64::from(raw_size));
-        if end.is_none_or(|byte_end| byte_end > file_size) {
-            return Err(PeValidationError::TruncatedHeader {
-                section: "section raw data exceeds file size",
-            });
-        }
-    }
-    Ok(SectionMapping {
-        virtual_address,
-        virtual_size,
-        raw_ptr,
-        raw_size,
-    })
-}
-
 pub(super) fn read_data_directory(
     bytes: &[u8],
     opt_offset: usize,
@@ -238,4 +203,35 @@ pub(super) fn read_data_directory(
     let rva = read_u32(bytes, abs, "DataDirectory RVA").ok()?;
     let size = read_u32(bytes, abs + 4, "DataDirectory Size").ok()?;
     (rva != 0 && size != 0).then_some((rva, size))
+}
+
+pub(super) fn parse_optional_magic(
+    bytes: &[u8],
+    opt_offset: usize,
+    opt_size: usize,
+    architecture: Architecture,
+) -> Result<(PeFormat, usize, usize, usize), PeValidationError> {
+    let opt_end = opt_offset
+        .checked_add(opt_size)
+        .ok_or(PeValidationError::TruncatedHeader {
+            section: "optional header",
+        })?;
+    if opt_end > bytes.len() || opt_size < 2 {
+        return Err(PeValidationError::TruncatedHeader {
+            section: "optional header",
+        });
+    }
+    let magic = read_u16(bytes, opt_offset, "optional header magic")?;
+    let layout = match magic {
+        PE32_MAGIC => (PeFormat::Pe32, PE32_MIN_OPT_SIZE, 92, 96),
+        PE32_PLUS_MAGIC => (PeFormat::Pe32Plus, PE32_PLUS_MIN_OPT_SIZE, 108, 112),
+        other => return Err(PeValidationError::InvalidOptionalHeaderMagic { magic: other }),
+    };
+    if opt_size < layout.1 {
+        return Err(PeValidationError::TruncatedHeader {
+            section: "optional header standard fields",
+        });
+    }
+    validate_arch_format_match(architecture, layout.0)?;
+    Ok(layout)
 }

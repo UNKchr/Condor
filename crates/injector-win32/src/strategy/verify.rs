@@ -7,7 +7,7 @@ use injector_domain::model::injection::{ModuleVerification, ValidatedInjectionRe
 use injector_domain::model::process::{ProcessAccess, ProcessId};
 use injector_domain::model::progress::{InjectionEvent, InjectionStage};
 use injector_domain::ports::handle::ProcessHandle;
-use injector_domain::ports::module_inspector::ModuleInspector;
+use injector_domain::ports::module_inspector::{ModuleInspector, ModuleLookup};
 use injector_domain::ports::strategy::ProgressSink;
 
 pub(super) fn verify_live_target(
@@ -58,13 +58,19 @@ pub(super) fn verify_loaded_module(
     exit_code: u32,
     sink: &mut dyn ProgressSink,
 ) -> Result<ModuleVerification, DomainError> {
-    if let Some(base_address) = inspector.find_module_base(pid, dll_path) {
-        return Ok(ModuleVerification::Verified { base_address });
-    }
-    if is_plausible_hmodule_low32(exit_code) {
-        return Ok(ModuleVerification::ExitCodeOnly {
-            exit_code_low32: exit_code,
-        });
+    match inspector.lookup_module(pid, dll_path) {
+        ModuleLookup::Loaded(base_address) => {
+            let expected_low32 = u32::try_from(base_address & 0xFFFF_FFFF).unwrap_or(0);
+            if exit_code == expected_low32 {
+                return Ok(ModuleVerification::Verified { base_address });
+            }
+        }
+        ModuleLookup::Unavailable if is_plausible_hmodule_low32(exit_code) => {
+            return Ok(ModuleVerification::ExitCodeOnly {
+                exit_code_low32: exit_code,
+            });
+        }
+        ModuleLookup::NotLoaded | ModuleLookup::Unavailable => {}
     }
 
     sink.emit(InjectionEvent::now(

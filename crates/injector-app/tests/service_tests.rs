@@ -236,7 +236,7 @@ fn inject_happy_path_updates_state_history_and_emits_outcome() {
     assert!(
         events
             .iter()
-            .any(|ev| matches!(ev, AppEvent::InjectionSucceeded(_)))
+            .any(|ev| matches!(ev, AppEvent::InjectionSucceeded { .. }))
     );
 }
 

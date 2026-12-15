@@ -187,7 +187,7 @@ fn worker_processes_commands_asynchronously_and_shuts_down_cleanly() -> Result<(
     assert!(
         received
             .iter()
-            .any(|ev| matches!(ev, AppEvent::InjectionSucceeded(_)))
+            .any(|ev| matches!(ev, AppEvent::InjectionSucceeded { .. }))
     );
 
     worker.shutdown();

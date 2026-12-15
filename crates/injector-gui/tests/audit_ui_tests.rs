@@ -214,7 +214,7 @@ async fn ui_blocks_uninspected_dll_surfaces_module_errors_and_prevents_pid_resur
     .await;
     assert_eq!(
         state.read_with(cx, |s, _| s.inject_readiness()),
-        InjectReadiness::Blocked(ReadinessReason::InspectionFailed)
+        InjectReadiness::Blocked(ReadinessReason::PeNotInspected)
     );
     assert!(state.read_with(cx, |s, _| s.modules_error().is_some()));
 
@@ -289,4 +289,41 @@ async fn verify_pid_reuse_stays_exited(
         });
     });
     assert_eq!(ejects.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+async fn ui_watch_settle_delay_locked_while_watching_and_correlated_inject_blocks_double_dispatch(
+    cx: &mut TestAppContext,
+) {
+    let procs = Arc::new(Mutex::new(vec![mk_proc(100, "game.exe", 42)]));
+    let ejects = Arc::new(AtomicUsize::new(0));
+    let Some((window, state)) = open_audit_ui(cx, Arc::clone(&procs), Arc::clone(&ejects)).await
+    else {
+        assert_eq!("open_audit_ui", "");
+        return;
+    };
+
+    // Inspect a real valid DLL and start Watch -> settle delay cannot mutate while active.
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            s.set_dll_path(PathBuf::from(r"C:\Payloads\valid.dll"), cx);
+            s.set_watch_name_draft(String::from("game.exe"), cx);
+            s.set_watch_settle_ms(500, cx);
+        });
+    });
+    cx.wait_for(window, Duration::from_secs(2), |_, cx| {
+        state.read(cx).inspected_pe().is_some()
+    })
+    .await;
+    cx.update(|cx| {
+        state.update(cx, AppState::toggle_watch);
+    });
+    cx.wait_for(window, Duration::from_secs(2), |_, cx| {
+        state.read(cx).active_watch_target().is_some()
+    })
+    .await;
+    cx.update(|cx| {
+        state.update(cx, |s, cx| s.set_watch_settle_ms(1500, cx));
+    });
+    assert_eq!(state.read_with(cx, |s, _| s.watch_settle_ms()), 500);
 }

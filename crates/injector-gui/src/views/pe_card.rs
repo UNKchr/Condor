@@ -76,7 +76,7 @@ fn format_missing_deps(meta: &PeMetadata) -> Option<String> {
 fn render_sha256_row(state: &Entity<AppState>, hash: String, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let copy_state = state.clone();
-    let short = hash[..hash.len().min(16)].to_owned();
+    let short: String = hash.chars().take(16).collect();
     h_flex()
         .justify_between()
         .items_center()

@@ -1,18 +1,17 @@
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use injector_domain::error::DomainError;
 use injector_domain::model::injection::{LoadedModule, RemoteThreadOutcome};
+use injector_domain::model::pe::PeValidationError;
 use injector_domain::model::process::{Architecture, ProcessAccess, ProcessId};
 use injector_domain::ports::enumerator::ProcessEnumerator;
 use injector_domain::ports::handle::{ProcessHandle, ProcessOpener, RemoteMemory};
-use injector_domain::ports::module_inspector::{
-    ModuleEjector, ModuleInspector, NoopModuleInspector,
-};
+use injector_domain::ports::module_inspector::{ModuleEjector, ModuleInspector};
 use injector_win32::pe::exports::{ExportLookup, lookup_pe_export_in_bytes};
 use injector_win32::pe::parser::parse_pe_bytes;
 use injector_win32::process::enumerator::Win32ProcessEnumerator;
@@ -40,6 +39,8 @@ fn init_pe32_plus_base(
     let opt = coff + 20;
     buf[opt..opt + 2].copy_from_slice(&0x020B_u16.to_le_bytes());
     buf[opt + 16..opt + 20].copy_from_slice(&entry_point_rva.to_le_bytes());
+    buf[opt + 32..opt + 36].copy_from_slice(&0x1000_u32.to_le_bytes());
+    buf[opt + 36..opt + 40].copy_from_slice(&0x200_u32.to_le_bytes());
     buf[opt + 56..opt + 60].copy_from_slice(&image_size.to_le_bytes());
     buf[opt + 60..opt + 64].copy_from_slice(&size_of_headers.to_le_bytes());
     buf[opt + 68..opt + 70].copy_from_slice(&3_u16.to_le_bytes());
@@ -101,21 +102,29 @@ fn break_pe_rva_to_file_offset_must_not_abort_all_sections_after_overflowing_sec
     set_data_dir(&mut buf, opt, 14, 0x2300, 72);
     buf[0x700 + 16..0x700 + 20].copy_from_slice(&1_u32.to_le_bytes());
 
-    let meta = parse_pe_bytes(Path::new("overflow_sec0.dll"), &buf)?;
+    // Overflowing Section 0 (VA=0xFFFF_F000 > SizeOfImage) is rejected outright at header validation.
+    assert!(matches!(
+        parse_pe_bytes(Path::new("overflow_sec0.dll"), &buf),
+        Err(PeValidationError::CorruptHeader { .. })
+    ));
+
+    // Replacing Section 0 with valid virtual bounds parses Section 1's imports, CLR, and exports.
+    write_section_header(&mut buf, opt, 0, 0x400, 0x1000, 0, 0);
+    let meta = parse_pe_bytes(Path::new("valid_sec0.dll"), &buf)?;
     let export = lookup_pe_export_in_bytes(&buf, "SecretFn")?;
 
     assert!(
         !meta.dependencies.is_empty(),
-        "rva_to_file_offset aborted on overflowing Section 0 and hid all Section 1 imports"
+        "rva_to_file_offset hid Section 1 imports"
     );
     assert!(
         meta.is_dotnet_il_only,
-        "rva_to_file_offset aborted on overflowing Section 0 and missed CLR ILONLY flag"
+        "rva_to_file_offset missed CLR ILONLY flag"
     );
     assert_eq!(
         export,
         Some(ExportLookup::Rva(0x2100)),
-        "rva_to_file_offset aborted on overflowing Section 0 and missed SecretFn export"
+        "rva_to_file_offset missed SecretFn export"
     );
     Ok(())
 }
@@ -323,11 +332,39 @@ fn break_ejector_must_verify_live_module_base_and_block_spoofed_critical_or_bogu
     );
 }
 
+struct TwoPhaseEjectInspector {
+    calls: AtomicUsize,
+    initial: Vec<LoadedModule>,
+}
+
+impl ModuleInspector for TwoPhaseEjectInspector {
+    fn find_module_base(&self, _pid: ProcessId, _dll_path: &Path) -> Option<u64> {
+        None
+    }
+    fn list_modules(&self, _pid: ProcessId) -> Result<Vec<LoadedModule>, DomainError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(self.initial.clone())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+}
+
 #[test]
 fn break_ejector_must_not_claim_unloaded_true_when_module_verification_fails()
 -> Result<(), DomainError> {
     let target_pid = ProcessId::from_raw(std::process::id().saturating_add(7));
-    let ejector = Win32ModuleEjector::with_module_inspector(Arc::new(NoopModuleInspector));
+    let inspector = Arc::new(TwoPhaseEjectInspector {
+        calls: AtomicUsize::new(0),
+        initial: vec![LoadedModule {
+            name: String::from("plugin.dll"),
+            path: PathBuf::from(r"C:\Payloads\plugin.dll"),
+            base_address: 0x7FF8_5000_0000,
+            image_size: 0x10000,
+            is_system_critical: false,
+        }],
+    });
+    let ejector = Win32ModuleEjector::with_module_inspector(inspector);
     let opener = SpyOpener {
         thread_spawned: Arc::new(AtomicBool::new(false)),
         exit_code: 1,
@@ -343,7 +380,7 @@ fn break_ejector_must_not_claim_unloaded_true_when_module_verification_fails()
     )?;
     assert!(
         !outcome.unloaded,
-        "Win32ModuleEjector claimed unloaded=true even though ModuleInspector returned empty/unavailable"
+        "Win32ModuleEjector claimed unloaded=true even though post-eject ModuleInspector returned empty/unavailable"
     );
     Ok(())
 }

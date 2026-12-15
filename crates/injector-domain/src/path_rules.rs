@@ -5,21 +5,24 @@ mod checks;
 use std::path::{Component, Path};
 
 use crate::error::DomainError;
+pub use checks::{format_display_windows_path, is_reserved_device_name};
 use checks::{
-    has_alternate_data_stream, has_server_and_share, is_drive_prefix, is_reserved_device_name,
-    strip_ascii_unc_prefix, strip_leading_prefix,
+    has_alternate_data_stream, has_forbidden_device_or_verbatim_prefix, has_server_and_share,
+    is_strict_backslash_drive_prefix, strip_leading_prefix, strip_strict_unc_backslash_prefix,
 };
 
-/// Maximum length of a Win32/NT `UNICODE_STRING` path in UTF-16 code units.
-pub(crate) const MAX_WIN32_PATH_UTF16_UNITS: usize = 32_767;
+/// Maximum length of a Win32/NT `UNICODE_STRING` path in UTF-16 code units excluding the trailing
+/// NUL terminator (`32_766 + 1 = 32_767` units = `65_534` bytes `<= u16::MAX`).
+pub(crate) const MAX_WIN32_PATH_UTF16_UNITS: usize = 32_766;
 
 /// Validates raw user-supplied or canonical path hygiene without requiring `is_absolute()`.
 ///
-/// Rejects empty strings, paths exceeding 32,767 UTF-16 code units, embedded NULs or ASCII control
-/// characters (`0x00..=0x1F`), Win32/NT device namespaces (`\\.\`, `\??\`, `//?/`), non-file
-/// verbatim namespaces (`\\?\PIPE\`, `\\?\GLOBALROOT\`, `\\?\NUL`, etc.), NTFS Alternate Data
-/// Streams, Win32 illegal filename characters (`< > " | ? *`), DOS/console reserved names, and
-/// path segments ending with trailing spaces or dots.
+/// Rejects empty strings, paths exceeding 32,766 UTF-16 code units (reserving 1 unit for NUL
+/// within `UNICODE_STRING.MaximumLength`), embedded NULs or ASCII control characters
+/// (`0x00..=0x1F`), Win32/NT device namespaces (`\\.\`, `\??\`, mixed slashes), non-file verbatim
+/// namespaces (`\\?\PIPE\`, `\\?\GLOBALROOT\`, `\\?\NUL`, forward slashes inside `\\?\`), NTFS
+/// Alternate Data Streams, Win32 illegal filename characters (`< > " | ? *`), DOS/console reserved
+/// names, and path segments ending with trailing spaces or dots.
 ///
 /// # Errors
 ///
@@ -32,7 +35,7 @@ pub fn validate_raw_path_hygiene(path: &Path) -> Result<(), DomainError> {
     if raw.encode_utf16().count() > MAX_WIN32_PATH_UTF16_UNITS {
         return Err(invalid_path(
             path,
-            "path exceeds Win32 UNICODE_STRING maximum length (32,767 UTF-16 code units)",
+            "path exceeds Win32 UNICODE_STRING maximum length (32,766 UTF-16 code units before NUL)",
         ));
     }
     if raw.contains('\0') {
@@ -47,15 +50,10 @@ pub fn validate_raw_path_hygiene(path: &Path) -> Result<(), DomainError> {
             "path contains ASCII control characters (0x01..=0x1F)",
         ));
     }
-    if raw.starts_with(r"\\.\")
-        || raw.starts_with("//./")
-        || raw.starts_with(r"\??\")
-        || raw.starts_with("/??/")
-        || raw.starts_with("//?/")
-    {
+    if has_forbidden_device_or_verbatim_prefix(&raw) {
         return Err(invalid_path(
             path,
-            "Win32/NT device or forward-slash verbatim namespace paths are forbidden",
+            "Win32/NT device or malformed verbatim namespace paths are forbidden",
         ));
     }
     validate_verbatim_namespace(path, &raw)?;
@@ -77,12 +75,6 @@ pub fn validate_raw_path_hygiene(path: &Path) -> Result<(), DomainError> {
 pub fn validate_dll_path(path: &Path) -> Result<(), DomainError> {
     validate_raw_path_hygiene(path)?;
     let raw = path.to_string_lossy();
-    if raw.starts_with("//?/") {
-        return Err(invalid_path(
-            path,
-            "forward-slash verbatim prefix '//?/' is forbidden",
-        ));
-    }
     if raw.ends_with('\\') || raw.ends_with('/') {
         return Err(invalid_path(
             path,
@@ -100,16 +92,19 @@ pub fn validate_dll_path(path: &Path) -> Result<(), DomainError> {
 }
 
 fn validate_verbatim_namespace(path: &Path, raw: &str) -> Result<(), DomainError> {
-    let Some(rest) = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix("//?/"))
-    else {
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
         return Ok(());
     };
-    if is_drive_prefix(rest) {
+    if rest.contains('/') {
+        return Err(invalid_path(
+            path,
+            "forward slashes are forbidden inside \\\\?\\ verbatim paths",
+        ));
+    }
+    if is_strict_backslash_drive_prefix(rest) {
         return Ok(());
     }
-    if let Some(unc_tail) = strip_ascii_unc_prefix(rest)
+    if let Some(unc_tail) = strip_strict_unc_backslash_prefix(rest)
         && has_server_and_share(unc_tail)
     {
         return Ok(());

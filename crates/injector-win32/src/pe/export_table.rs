@@ -2,14 +2,21 @@
 //! (pure safe Rust, zero `unsafe`).
 
 use std::cmp::Ordering;
-use std::path::Path;
 
 use crate::pe::exports::ExportLookup;
+use crate::pe::forwarder::parse_forwarder;
 use crate::pe::imports::{PeByteSource, SectionMapping, rva_to_file_offset};
 
 const EXPORT_DIRECTORY_SIZE: usize = 40;
 const MAX_EXPORT_NAMES: u32 = 65_536;
 const MAX_SYMBOL_NAME_BYTES: usize = 256;
+const MAX_EXPORT_SEARCH_NAME_BYTES: usize = 16_384;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ImageBounds {
+    pub(super) size_of_headers: u32,
+    pub(super) image_size: u32,
+}
 
 struct ExportHeader {
     ordinal_base: u32,
@@ -23,6 +30,7 @@ struct ExportHeader {
 pub(super) fn lookup_export<S: PeByteSource>(
     source: &mut S,
     export_dir: (u32, u32),
+    bounds: ImageBounds,
     sections: &[SectionMapping],
     symbol_name: &str,
 ) -> Option<ExportLookup> {
@@ -36,18 +44,26 @@ pub(super) fn lookup_export<S: PeByteSource>(
         hdr.ordinals_rva.checked_add(name_idx.checked_mul(2)?)?,
         sections,
     )?;
-    resolve_eat_entry(source, &hdr, export_dir, sections, u32::from(eat_idx))
+    resolve_eat_entry(
+        source,
+        &hdr,
+        export_dir,
+        bounds,
+        sections,
+        u32::from(eat_idx),
+    )
 }
 
 pub(super) fn lookup_export_by_ordinal<S: PeByteSource>(
     source: &mut S,
     export_dir: (u32, u32),
+    bounds: ImageBounds,
     sections: &[SectionMapping],
     ordinal: u16,
 ) -> Option<ExportLookup> {
     let hdr = read_export_header(source, export_dir.0, sections)?;
     let eat_idx = u32::from(ordinal).checked_sub(hdr.ordinal_base)?;
-    resolve_eat_entry(source, &hdr, export_dir, sections, eat_idx)
+    resolve_eat_entry(source, &hdr, export_dir, bounds, sections, eat_idx)
 }
 
 fn read_export_header<S: PeByteSource>(
@@ -74,6 +90,7 @@ fn resolve_eat_entry<S: PeByteSource>(
     source: &mut S,
     hdr: &ExportHeader,
     export_dir: (u32, u32),
+    bounds: ImageBounds,
     sections: &[SectionMapping],
     eat_idx: u32,
 ) -> Option<ExportLookup> {
@@ -94,6 +111,9 @@ fn resolve_eat_entry<S: PeByteSource>(
         let forwarder = read_ascii_cstring_at_rva(source, func_rva, sections)?;
         return parse_forwarder(&forwarder);
     }
+    if func_rva < bounds.size_of_headers || func_rva >= bounds.image_size {
+        return None;
+    }
     Some(ExportLookup::Rva(func_rva))
 }
 
@@ -112,41 +132,13 @@ fn find_export_name_index<S: PeByteSource>(
             hdr.names_rva.checked_add(mid.checked_mul(4)?)?,
             sections,
         )?;
-        let candidate = read_ascii_cstring_at_rva(source, name_rva, sections)?;
-        match candidate.as_str().cmp(target) {
+        match cmp_ascii_cstring_at_rva(source, name_rva, sections, target)? {
             Ordering::Equal => return Some(mid),
             Ordering::Less => low = mid + 1,
             Ordering::Greater => high = mid,
         }
     }
     None
-}
-
-fn parse_forwarder(forwarder: &str) -> Option<ExportLookup> {
-    let (raw_module, symbol) = forwarder.rsplit_once('.')?;
-    if raw_module.is_empty() || symbol.is_empty() {
-        return None;
-    }
-    let has_module_ext = Path::new(raw_module).extension().is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("dll")
-            || ext.eq_ignore_ascii_case("drv")
-            || ext.eq_ignore_ascii_case("sys")
-            || ext.eq_ignore_ascii_case("ocx")
-            || ext.eq_ignore_ascii_case("exe")
-    });
-    let module = if has_module_ext {
-        raw_module.to_owned()
-    } else {
-        format!("{raw_module}.dll")
-    };
-    if let Some(ord_str) = symbol.strip_prefix('#') {
-        let ordinal = ord_str.parse::<u16>().ok()?;
-        return Some(ExportLookup::ForwardedOrdinal { module, ordinal });
-    }
-    Some(ExportLookup::Forwarded {
-        module,
-        symbol: symbol.to_owned(),
-    })
 }
 
 fn read_u16_at_rva<S: PeByteSource>(
@@ -167,6 +159,42 @@ fn read_u32_at_rva<S: PeByteSource>(
     let offset = rva_to_file_offset(rva, sections)?;
     let mut buf = [0_u8; 4];
     (source.read_at(offset, &mut buf) == 4).then(|| u32::from_le_bytes(buf))
+}
+
+fn cmp_ascii_cstring_at_rva<S: PeByteSource>(
+    source: &mut S,
+    rva: u32,
+    sections: &[SectionMapping],
+    target: &str,
+) -> Option<Ordering> {
+    let base_offset = rva_to_file_offset(rva, sections)?;
+    let target_bytes = target.as_bytes();
+    let mut chunk = [0_u8; MAX_SYMBOL_NAME_BYTES];
+    let mut pos = 0_usize;
+
+    while pos < MAX_EXPORT_SEARCH_NAME_BYTES {
+        let read_offset = base_offset.checked_add(u64::try_from(pos).ok()?)?;
+        let n = source.read_at(read_offset, &mut chunk);
+        if n == 0 {
+            return None;
+        }
+        for &byte in &chunk[..n] {
+            if byte == 0 {
+                return (pos != 0).then(|| pos.cmp(&target_bytes.len()));
+            }
+            if !byte.is_ascii_graphic() {
+                return None;
+            }
+            if pos >= target_bytes.len() {
+                return Some(Ordering::Greater);
+            }
+            match byte.cmp(&target_bytes[pos]) {
+                Ordering::Equal => pos += 1,
+                non_eq => return Some(non_eq),
+            }
+        }
+    }
+    None
 }
 
 fn read_ascii_cstring_at_rva<S: PeByteSource>(

@@ -11,7 +11,7 @@ use injector_domain::model::injection::{
 use injector_domain::model::process::{Architecture, ProcessAccess, ProcessId};
 use injector_domain::ports::handle::ProcessOpener;
 use injector_domain::ports::module_inspector::{ModuleEjector, ModuleInspector};
-use injector_domain::validation::validate_timeout;
+use injector_domain::validation::{ValidationContext, validate_eject_request};
 
 use crate::strategy::module_check::Win32ModuleInspector;
 use crate::strategy::symbol::resolve_free_library_for;
@@ -64,7 +64,12 @@ impl ModuleEjector for Win32ModuleEjector {
         let handle = opener.open(pid, EJECT_MINIMAL_ACCESS)?;
         let live_arch =
             verify_live_eject_target(handle.as_ref(), pid, base_address, expected_creation_time)?;
-        verify_mapped_ejectable_module(self.module_inspector.as_ref(), pid, base_address)?;
+        verify_mapped_ejectable_module(
+            self.module_inspector.as_ref(),
+            pid,
+            base_address,
+            module_name,
+        )?;
 
         let free_library_addr = resolve_free_library_for(pid, live_arch)?;
         let param = usize::try_from(base_address).map_err(|_| DomainError::OsError {
@@ -110,33 +115,11 @@ fn validate_eject_inputs(
     module_name: &str,
     timeout: Duration,
 ) -> Result<(), DomainError> {
-    if pid.is_system_idle() {
-        return Err(DomainError::InvalidTargetProcess {
-            pid,
-            reason: "cannot eject module from System Idle Process (PID 0)",
-        });
-    }
-    if pid.as_u32() == std::process::id() {
-        return Err(DomainError::InvalidTargetProcess {
-            pid,
-            reason: "self-ejection from the injector process is forbidden",
-        });
-    }
-    validate_timeout(timeout)?;
-    if base_address == 0 {
-        return Err(DomainError::OsError {
-            operation: "Win32ModuleEjector::eject",
-            code: 0,
-            message: String::from("cannot eject module with null base address"),
-        });
-    }
-    if is_system_critical_module(module_name) {
-        return Err(DomainError::InvalidTargetProcess {
-            pid,
-            reason: "ejecting critical Windows system or main executable modules is forbidden",
-        });
-    }
-    Ok(())
+    let ctx = ValidationContext {
+        injector_arch: Architecture::host(),
+        injector_pid: ProcessId::from_raw(std::process::id()),
+    };
+    validate_eject_request(ctx, pid, base_address, module_name, timeout)
 }
 
 fn verify_live_eject_target(
@@ -182,12 +165,14 @@ fn verify_mapped_ejectable_module(
     inspector: &dyn ModuleInspector,
     pid: ProcessId,
     base_address: u64,
+    requested_name: &str,
 ) -> Result<(), DomainError> {
-    let Ok(modules) = inspector.list_modules(pid) else {
-        return Ok(());
-    };
+    let modules = inspector.list_modules(pid)?;
     if modules.is_empty() {
-        return Ok(());
+        return Err(DomainError::InvalidTargetProcess {
+            pid,
+            reason: "unable to verify mapped modules in target process before ejection",
+        });
     }
     let Some(found) = modules.iter().find(|m| m.base_address == base_address) else {
         return Err(DomainError::InvalidTargetProcess {
@@ -204,7 +189,42 @@ fn verify_mapped_ejectable_module(
             reason: "ejecting critical Windows system or main executable modules is forbidden",
         });
     }
+    if !module_name_matches_loaded(requested_name, &found.name, &found.path.to_string_lossy()) {
+        return Err(DomainError::InvalidTargetProcess {
+            pid,
+            reason: "mapped module at base address does not match requested module name",
+        });
+    }
     Ok(())
+}
+
+fn module_name_matches_loaded(requested: &str, loaded_name: &str, loaded_path: &str) -> bool {
+    let req_norm = normalize_module_filename(requested);
+    if req_norm.is_empty() {
+        return false;
+    }
+    let name_norm = normalize_module_filename(loaded_name);
+    if !name_norm.is_empty() && name_norm == req_norm {
+        return true;
+    }
+    let path_norm = normalize_module_filename(loaded_path);
+    !path_norm.is_empty() && path_norm == req_norm
+}
+
+fn normalize_module_filename(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim()
+        .trim_end_matches(['\\', '/'])
+        .trim();
+    let segment = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+    segment
+        .split(':')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(['.', ' '])
+        .to_lowercase()
 }
 
 fn confirm_module_unloaded(

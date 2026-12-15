@@ -1,5 +1,7 @@
 //! Pure domain validation rules (Parse, don't validate).
 
+mod guards;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -9,7 +11,12 @@ use crate::model::injection::{
 };
 use crate::model::pe::{PeMetadata, PeSubsystem, PeValidationError};
 use crate::model::process::{Architecture, ProcessId, ProcessInfo};
-pub use crate::path_rules::{validate_dll_path, validate_raw_path_hygiene};
+pub use crate::path_rules::{
+    format_display_windows_path, is_reserved_device_name, validate_dll_path,
+    validate_raw_path_hygiene,
+};
+use guards::KERNEL_SYSTEM_PID;
+pub use guards::{validate_eject_request, validate_pe_metadata_invariants};
 
 /// Context describing the host injector environment for validation checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +57,11 @@ pub fn validate_injection_request(
     canonical_dll_path: PathBuf,
 ) -> Result<ValidatedInjectionRequest, DomainError> {
     validate_target_pid(ctx.injector_pid, request.target_pid, target)?;
+    if let Some(expected_ct) = request.expected_creation_time
+        && target.creation_time != Some(expected_ct)
+    {
+        return Err(DomainError::ProcessExited { pid: target.pid });
+    }
     if !target.accessible || !target.injectable {
         return Err(DomainError::AccessDenied {
             pid: target.pid,
@@ -59,6 +71,7 @@ pub fn validate_injection_request(
     validate_timeout(request.timeout)?;
     validate_dll_path(&canonical_dll_path)?;
     validate_raw_path_hygiene(&request.dll_path)?;
+    validate_pe_metadata_invariants(pe_metadata)?;
     validate_pe_is_dll(pe_metadata)?;
     validate_user_mode_subsystem(pe_metadata)?;
     if pe_metadata.path != canonical_dll_path {
@@ -112,6 +125,12 @@ const fn validate_pid_invariants(
         return Err(DomainError::InvalidTargetProcess {
             pid: requested_pid,
             reason: "cannot inject into System Idle Process (PID 0)",
+        });
+    }
+    if requested_pid.as_u32() == KERNEL_SYSTEM_PID {
+        return Err(DomainError::InvalidTargetProcess {
+            pid: requested_pid,
+            reason: "cannot inject into Windows kernel System process (PID 4)",
         });
     }
     if requested_pid.as_u32() == injector_pid.as_u32() {

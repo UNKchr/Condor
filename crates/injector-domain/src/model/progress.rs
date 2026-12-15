@@ -40,9 +40,9 @@ impl InjectionStage {
         match self {
             Self::Validating => 0,
             Self::OpeningProcess => 1,
-            Self::AllocatingRemoteMemory => 2,
-            Self::WritingPayload => 3,
-            Self::ResolvingEntryPoint => 4,
+            Self::ResolvingEntryPoint => 2,
+            Self::AllocatingRemoteMemory => 3,
+            Self::WritingPayload => 4,
             Self::CreatingRemoteThread => 5,
             Self::WaitingForCompletion => 6,
             Self::CleaningUp => 7,

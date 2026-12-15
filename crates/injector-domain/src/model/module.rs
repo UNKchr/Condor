@@ -47,20 +47,35 @@ pub struct EjectOutcome {
     pub elapsed: Duration,
 }
 
-/// Returns `true` if `module_name` refers to a core Windows system DLL or executable image whose
-/// remote unloading would crash the target process.
+/// Returns `true` if `module_name` refers to a core Windows system DLL, executable image, or
+/// malformed control-character-bearing module name whose remote unloading must be blocked.
 ///
-/// Normalizes full paths, verbatim prefixes, quotes, NTFS `:stream` suffixes, trailing dots/spaces,
-/// and bare stems without `.dll` (e.g. `C:\Windows\System32\kernel32.dll`, `"ntdll.dll"`,
-/// `kernel32.dll:stream`, `kernel32.dll.`, `kernel32`).
+/// Normalizes full paths, verbatim prefixes, quotes, trailing slashes, NTFS `:stream` suffixes,
+/// whitespace/tabs around segments, trailing dots/spaces (including before `.dll`/`.exe`), and
+/// bare stems without `.dll`.
 #[must_use]
 pub fn is_system_critical_module(module_name: &str) -> bool {
-    let trimmed = module_name.trim().trim_matches(['"', '\'']).trim();
+    if module_name
+        .bytes()
+        .any(|b| b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n'))
+    {
+        return true;
+    }
+    let trimmed = module_name
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim()
+        .trim_end_matches(['\\', '/'])
+        .trim();
     if trimmed.is_empty() {
         return false;
     }
-    let last_segment = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
-    let without_stream = last_segment.split(':').next().unwrap_or(last_segment);
+    let last_segment = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+    let without_stream = last_segment
+        .split(':')
+        .next()
+        .unwrap_or(last_segment)
+        .trim();
     let normalized = without_stream.trim_end_matches(['.', ' ']);
     if normalized.is_empty() {
         return false;
@@ -72,7 +87,14 @@ pub fn is_system_critical_module(module_name: &str) -> bool {
         return true;
     }
     let lower = normalized.to_ascii_lowercase();
-    let stem = lower.strip_suffix(".dll").unwrap_or(&lower);
+    let stem = lower
+        .strip_suffix(".dll")
+        .unwrap_or(&lower)
+        .trim_end_matches(['.', ' ']);
+    is_critical_windows_stem(stem)
+}
+
+fn is_critical_windows_stem(stem: &str) -> bool {
     matches!(
         stem,
         "ntdll"

@@ -113,9 +113,9 @@ impl InjectionStrategy for AdversarialStrategy {
     ) -> Result<InjectionOutcome, DomainError> {
         for stage in [
             InjectionStage::OpeningProcess,
+            InjectionStage::ResolvingEntryPoint,
             InjectionStage::AllocatingRemoteMemory,
             InjectionStage::WritingPayload,
-            InjectionStage::ResolvingEntryPoint,
             InjectionStage::CreatingRemoteThread,
             InjectionStage::WaitingForCompletion,
             InjectionStage::CleaningUp,

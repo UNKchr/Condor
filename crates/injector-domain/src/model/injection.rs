@@ -36,6 +36,10 @@ impl fmt::Display for InjectionMethod {
 pub struct InjectionRequest {
     /// Target process ID.
     pub target_pid: ProcessId,
+    /// Optional pinned target creation timestamp (`FILETIME` ticks) to reject recycled PIDs.
+    pub expected_creation_time: Option<u64>,
+    /// Optional caller-assigned correlation ID echoed in terminal events.
+    pub request_id: Option<u64>,
     /// Path to the DLL to inject.
     pub dll_path: PathBuf,
     /// Injection technique to execute.
@@ -50,6 +54,8 @@ impl InjectionRequest {
     pub const fn new(target_pid: ProcessId, dll_path: PathBuf, method: InjectionMethod) -> Self {
         Self {
             target_pid,
+            expected_creation_time: None,
+            request_id: None,
             dll_path,
             method,
             timeout: DEFAULT_INJECTION_TIMEOUT,

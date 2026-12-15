@@ -1,7 +1,6 @@
 //! Read-only query helpers, readiness diagnostics, and accessors for [`crate::app_state::AppState`].
 
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::time::Duration;
 
 use injector_app::event::LogEntry;
@@ -13,9 +12,10 @@ use injector_domain::model::process::{Architecture, PrivilegeLevel, ProcessId, P
 use injector_domain::model::progress::OperationState;
 
 use crate::app_state::AppState;
+use crate::state_format::{evaluate_pe_inspect_readiness, format_logs_clipboard_text};
 use crate::state_types::{
-    BottomTab, InjectReadiness, LogFilter, ModulesLoadState, ReadinessReason, WatchUiState,
-    check_pe_readiness, format_utc_hms,
+    BottomTab, InjectReadiness, LogFilter, ModulesLoadState, PeInspectState, ReadinessReason,
+    TargetSelection, WatchUiState,
 };
 
 impl AppState {
@@ -42,7 +42,7 @@ impl AppState {
     /// Evaluates exact injection readiness or the specific reason it is currently blocked.
     #[must_use]
     pub fn inject_readiness(&self) -> InjectReadiness {
-        if self.injection_dispatch_pending || self.operation_state.is_busy() {
+        if self.in_flight_inject_id.is_some() || self.operation_state.is_busy() {
             return InjectReadiness::Blocked(ReadinessReason::Busy);
         }
         let Some(proc_info) = self.selected_process() else {
@@ -71,14 +71,7 @@ impl AppState {
         if self.dll_path_text.trim().is_empty() {
             return InjectReadiness::Blocked(ReadinessReason::NoDllPath);
         }
-        let Some(pe) = &self.inspected_pe else {
-            return InjectReadiness::Blocked(if self.last_error.is_some() {
-                ReadinessReason::InspectionFailed
-            } else {
-                ReadinessReason::PeNotInspected
-            });
-        };
-        check_pe_readiness(pe, target_arch)
+        evaluate_pe_inspect_readiness(&self.pe_inspect_state, target_arch)
     }
 
     #[must_use]
@@ -88,13 +81,7 @@ impl AppState {
 
     #[must_use]
     pub fn format_visible_logs_text(&self) -> String {
-        let mut out = String::new();
-        for entry in self.filtered_logs() {
-            let ts = format_utc_hms(entry.timestamp);
-            let stage = entry.stage.map_or_else(String::new, |s| format!("[{s}] "));
-            let _ = writeln!(out, "[{ts}] [{}] {stage}{}", entry.level, entry.message);
-        }
-        out
+        format_logs_clipboard_text(&self.filtered_logs())
     }
 
     #[must_use]
@@ -137,14 +124,19 @@ impl AppState {
 
     #[must_use]
     pub fn selected_process(&self) -> Option<&ProcessInfo> {
-        let crate::state_types::TargetSelection::Active { pid, creation_time } =
-            self.selected_target
+        let TargetSelection::Active {
+            pid,
+            creation_time,
+            process_name,
+        } = &self.selected_target
         else {
             return None;
         };
-        self.processes
-            .iter()
-            .find(|p| p.pid == pid && (creation_time.is_none() || p.creation_time == creation_time))
+        self.processes.iter().find(|p| {
+            p.pid == *pid
+                && p.creation_time == *creation_time
+                && (process_name.is_empty() || p.name.eq_ignore_ascii_case(process_name))
+        })
     }
 
     #[must_use]
@@ -153,8 +145,16 @@ impl AppState {
     }
 
     #[must_use]
+    pub const fn eject_in_flight(&self) -> bool {
+        self.eject_in_flight
+    }
+
+    #[must_use]
     pub const fn inspected_pe(&self) -> Option<&PeMetadata> {
-        self.inspected_pe.as_ref()
+        match &self.pe_inspect_state {
+            PeInspectState::Ready(meta) => Some(meta),
+            PeInspectState::Idle | PeInspectState::Loading | PeInspectState::Failed(_) => None,
+        }
     }
 
     #[must_use]

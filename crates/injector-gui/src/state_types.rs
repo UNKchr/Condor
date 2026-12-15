@@ -4,10 +4,10 @@ use std::fmt;
 
 use injector_app::event::LogLevel;
 use injector_app::watch::WatchConfig;
-use injector_domain::model::pe::PeSubsystem;
+use injector_domain::error::DomainError;
+use injector_domain::model::pe::{PeMetadata, PeSubsystem};
 use injector_domain::model::process::{Architecture, ProcessId};
 
-pub(crate) use crate::state_format::check_pe_readiness;
 pub use crate::state_format::{format_display_path, format_utc_hms};
 
 /// Selectable injection timeout presets in seconds (all within domain bounds 100ms..=60s).
@@ -24,14 +24,25 @@ pub(crate) enum WatchUiState {
     Watching(WatchConfig),
 }
 
-/// Selection lifecycle for the target process in `AppState`, pinned by `creation_time`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Lifecycle of read-only PE inspection, decoupled from transactional injection state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum PeInspectState {
+    #[default]
+    Idle,
+    Loading,
+    Ready(PeMetadata),
+    Failed(DomainError),
+}
+
+/// Selection lifecycle for the target process in `AppState`, pinned by `creation_time` and name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) enum TargetSelection {
     #[default]
     None,
     Active {
         pid: ProcessId,
         creation_time: Option<u64>,
+        process_name: String,
     },
     Exited {
         pid: ProcessId,
@@ -40,14 +51,14 @@ pub(crate) enum TargetSelection {
 }
 
 impl TargetSelection {
-    pub(crate) const fn pid(self) -> Option<ProcessId> {
+    pub(crate) const fn pid(&self) -> Option<ProcessId> {
         match self {
             Self::None => None,
-            Self::Active { pid, .. } | Self::Exited { pid, .. } => Some(pid),
+            Self::Active { pid, .. } | Self::Exited { pid, .. } => Some(*pid),
         }
     }
 
-    pub(crate) const fn is_exited(self) -> bool {
+    pub(crate) const fn is_exited(&self) -> bool {
         matches!(self, Self::Exited { .. })
     }
 }

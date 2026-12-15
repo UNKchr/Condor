@@ -104,11 +104,12 @@ fn render_modules_list(
         .child(
             uniform_list("modules-scroll-list", count, move |range, _window, cx| {
                 let snap = list_state.read(cx);
+                let eject_busy = snap.eject_in_flight() || snap.operation_state().is_busy();
                 let modules = snap.loaded_modules();
                 range
                     .filter_map(|idx| {
                         let module = modules.get(idx)?;
-                        Some(render_module_row(&list_state, idx, module, cx))
+                        Some(render_module_row(&list_state, idx, module, eject_busy, cx))
                     })
                     .collect()
             })
@@ -138,6 +139,7 @@ fn render_module_row(
     state: &Entity<AppState>,
     index: usize,
     module: &LoadedModule,
+    eject_busy: bool,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
@@ -175,13 +177,14 @@ fn render_module_row(
                         .child(format!("{base:#018x}  •  {size_kib} KiB")),
                 ),
         )
-        .child(render_eject_action(state, index, module))
+        .child(render_eject_action(state, index, module, eject_busy))
 }
 
 fn render_eject_action(
     state: &Entity<AppState>,
     index: usize,
     module: &LoadedModule,
+    eject_busy: bool,
 ) -> AnyElement {
     if module.is_system_critical {
         return Tag::secondary().xsmall().child("System").into_any_element();
@@ -194,6 +197,7 @@ fn render_eject_action(
         .xsmall()
         .label("Eject")
         .tooltip("Unload DLL from target process via FreeLibrary")
+        .disabled(eject_busy)
         .on_click(move |_, _, cx| {
             eject_state.update(cx, |s, cx| s.eject_module(base, name.clone(), cx));
         })

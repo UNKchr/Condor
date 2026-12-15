@@ -7,9 +7,16 @@ use injector_domain::error::DomainError;
 use injector_domain::model::pe::PeValidationError;
 use injector_domain::model::process::Architecture;
 
-use crate::pe::export_table::{lookup_export, lookup_export_by_ordinal};
+use crate::pe::export_table::{ImageBounds, lookup_export, lookup_export_by_ordinal};
 use crate::pe::inspector::open_and_parse_pe_headers;
-use crate::pe::parser::{parse_dos_offset, parse_pe_nt_headers_detailed};
+use crate::pe::parser::{ParsedNtHeaders, parse_dos_offset, parse_pe_nt_headers_detailed};
+
+const fn image_bounds(parsed: &ParsedNtHeaders) -> ImageBounds {
+    ImageBounds {
+        size_of_headers: parsed.size_of_headers,
+        image_size: parsed.metadata.image_size,
+    }
+}
 
 /// Resolved entry from a PE image's `IMAGE_EXPORT_DIRECTORY`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,9 +50,10 @@ pub fn lookup_pe_export_in_file(
     symbol_name: &str,
 ) -> Result<Option<ExportLookup>, DomainError> {
     let (mut file, parsed) = open_and_parse_pe_headers(path)?;
+    let bounds = image_bounds(&parsed);
     Ok(parsed
         .export_dir
-        .and_then(|dir| lookup_export(&mut file, dir, &parsed.sections, symbol_name)))
+        .and_then(|dir| lookup_export(&mut file, dir, bounds, &parsed.sections, symbol_name)))
 }
 
 /// Looks up `symbol_name` in an on-disk PE image, requiring its COFF architecture to equal
@@ -67,9 +75,10 @@ pub fn lookup_pe_export_in_file_for_arch(
             dll: parsed.metadata.architecture,
         });
     }
+    let bounds = image_bounds(&parsed);
     Ok(parsed
         .export_dir
-        .and_then(|dir| lookup_export(&mut file, dir, &parsed.sections, symbol_name)))
+        .and_then(|dir| lookup_export(&mut file, dir, bounds, &parsed.sections, symbol_name)))
 }
 
 /// Looks up an export by ordinal in an on-disk PE image, requiring its COFF architecture to equal
@@ -91,9 +100,10 @@ pub fn lookup_pe_export_ordinal_in_file_for_arch(
             dll: parsed.metadata.architecture,
         });
     }
-    Ok(parsed
-        .export_dir
-        .and_then(|dir| lookup_export_by_ordinal(&mut file, dir, &parsed.sections, ordinal)))
+    let bounds = image_bounds(&parsed);
+    Ok(parsed.export_dir.and_then(|dir| {
+        lookup_export_by_ordinal(&mut file, dir, bounds, &parsed.sections, ordinal)
+    }))
 }
 
 /// Looks up `symbol_name` in the export table of an in-memory PE32 or PE32+ image slice.
@@ -115,8 +125,9 @@ pub fn lookup_pe_export_in_bytes(
         })?;
     let parsed =
         parse_pe_nt_headers_detailed(Path::new("<memory>"), file_size, pe_offset, nt_slice)?;
+    let bounds = image_bounds(&parsed);
     let mut source = bytes;
     Ok(parsed
         .export_dir
-        .and_then(|dir| lookup_export(&mut source, dir, &parsed.sections, symbol_name)))
+        .and_then(|dir| lookup_export(&mut source, dir, bounds, &parsed.sections, symbol_name)))
 }

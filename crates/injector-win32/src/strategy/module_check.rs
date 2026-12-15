@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use injector_domain::model::process::ProcessId;
-use injector_domain::ports::module_inspector::ModuleInspector;
+use injector_domain::ports::module_inspector::{ModuleInspector, ModuleLookup};
 use windows::Win32::Foundation::{ERROR_BAD_LENGTH, ERROR_NO_MORE_FILES, HMODULE, WIN32_ERROR};
 use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -35,6 +35,10 @@ impl ModuleInspector for Win32ModuleInspector {
         find_loaded_module_base(pid, dll_path)
     }
 
+    fn lookup_module(&self, pid: ProcessId, dll_path: &Path) -> ModuleLookup {
+        lookup_loaded_module(pid, dll_path)
+    }
+
     fn list_modules(
         &self,
         pid: ProcessId,
@@ -46,12 +50,6 @@ impl ModuleInspector for Win32ModuleInspector {
     }
 }
 
-enum PsapiLookup {
-    Found(u64),
-    NotLoaded,
-    Unavailable,
-}
-
 /// Attempts to locate `target_dll_path` inside `pid` and return its true 64-bit base address.
 ///
 /// Primary path uses `EnumProcessModulesEx` + `GetModuleFileNameExW` (supports full 32K long
@@ -59,28 +57,37 @@ enum PsapiLookup {
 /// itself is unavailable (never re-scanning when PSAPI cleanly confirmed the module is absent).
 #[must_use]
 pub fn find_loaded_module_base(pid: ProcessId, target_dll_path: &Path) -> Option<u64> {
-    let expected = normalize_wide_for_compare(target_dll_path);
-
-    match find_via_psapi(pid, &expected) {
-        PsapiLookup::Found(base) => Some(base),
-        PsapiLookup::NotLoaded => None,
-        PsapiLookup::Unavailable => find_via_toolhelp_snapshot(pid, &expected),
+    match lookup_loaded_module(pid, target_dll_path) {
+        ModuleLookup::Loaded(base) => Some(base),
+        ModuleLookup::NotLoaded | ModuleLookup::Unavailable => None,
     }
 }
 
-fn find_via_psapi(pid: ProcessId, expected_wide: &[u16]) -> PsapiLookup {
+/// Tri-state lookup distinguishing loaded, confirmed absent, and unavailable inspection.
+#[must_use]
+pub fn lookup_loaded_module(pid: ProcessId, target_dll_path: &Path) -> ModuleLookup {
+    let expected = normalize_wide_for_compare(target_dll_path);
+
+    match find_via_psapi(pid, &expected) {
+        ModuleLookup::Loaded(base) => ModuleLookup::Loaded(base),
+        ModuleLookup::NotLoaded => ModuleLookup::NotLoaded,
+        ModuleLookup::Unavailable => find_via_toolhelp_snapshot(pid, &expected),
+    }
+}
+
+fn find_via_psapi(pid: ProcessId, expected_wide: &[u16]) -> ModuleLookup {
     let access = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
     // SAFETY: `OpenProcess` is called with read-only query flags to enumerate loaded modules.
     let Ok(raw) = (unsafe { OpenProcess(access, false, pid.as_u32()) }) else {
-        return PsapiLookup::Unavailable;
+        return ModuleLookup::Unavailable;
     };
     // SAFETY: `OpenProcess` succeeded and returned an owned process handle.
     let Some(process) = (unsafe { SafeHandle::from_raw(raw) }) else {
-        return PsapiLookup::Unavailable;
+        return ModuleLookup::Unavailable;
     };
 
     let Some(modules) = enum_process_modules(&process) else {
-        return PsapiLookup::Unavailable;
+        return ModuleLookup::Unavailable;
     };
 
     let mut path_buf = vec![0_u16; INITIAL_MODULE_PATH_LEN];
@@ -88,10 +95,10 @@ fn find_via_psapi(pid: ProcessId, expected_wide: &[u16]) -> PsapiLookup {
         if let Some(len) = query_module_filename_wide(&process, module, &mut path_buf)
             && paths_equal_ordinal(&normalize_wide_slice(&path_buf[..len]), expected_wide)
         {
-            return PsapiLookup::Found(module.0 as usize as u64);
+            return ModuleLookup::Loaded(module.0 as usize as u64);
         }
     }
-    PsapiLookup::NotLoaded
+    ModuleLookup::NotLoaded
 }
 
 pub(super) fn enum_process_modules(process: &SafeHandle) -> Option<Vec<HMODULE>> {
@@ -157,8 +164,10 @@ pub(super) fn query_module_filename_wide(
     }
 }
 
-fn find_via_toolhelp_snapshot(pid: ProcessId, expected_wide: &[u16]) -> Option<u64> {
-    let snapshot = create_module_snapshot_with_retry(pid)?;
+fn find_via_toolhelp_snapshot(pid: ProcessId, expected_wide: &[u16]) -> ModuleLookup {
+    let Some(snapshot) = create_module_snapshot_with_retry(pid) else {
+        return ModuleLookup::Unavailable;
+    };
     let mut entry = MODULEENTRY32W {
         dwSize: u32::try_from(size_of::<MODULEENTRY32W>()).unwrap_or(0),
         ..MODULEENTRY32W::default()
@@ -166,7 +175,7 @@ fn find_via_toolhelp_snapshot(pid: ProcessId, expected_wide: &[u16]) -> Option<u
 
     // SAFETY: `snapshot` is a valid module snapshot handle and `entry.dwSize` is initialized.
     if unsafe { Module32FirstW(snapshot.as_raw(), &raw mut entry) }.is_err() {
-        return None;
+        return ModuleLookup::Unavailable;
     }
 
     loop {
@@ -177,14 +186,16 @@ fn find_via_toolhelp_snapshot(pid: ProcessId, expected_wide: &[u16]) -> Option<u
             .unwrap_or(entry.szExePath.len());
         let candidate = normalize_wide_slice(&entry.szExePath[..end]);
         if paths_equal_ordinal(&candidate, expected_wide) {
-            return Some(entry.modBaseAddr as usize as u64);
+            return ModuleLookup::Loaded(entry.modBaseAddr as usize as u64);
         }
 
         // SAFETY: `snapshot` remains valid and `entry.dwSize` is initialized.
         match unsafe { Module32NextW(snapshot.as_raw(), &raw mut entry) } {
             Ok(()) => {}
-            Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_NO_MORE_FILES) => return None,
-            Err(_) => return None,
+            Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_NO_MORE_FILES) => {
+                return ModuleLookup::NotLoaded;
+            }
+            Err(_) => return ModuleLookup::Unavailable,
         }
     }
 }

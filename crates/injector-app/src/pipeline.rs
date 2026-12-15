@@ -49,12 +49,22 @@ pub(crate) fn run_injection_pipeline(
 ) -> Result<InjectionOutcome, DomainError> {
     validate_preliminary_request(deps.validation_ctx, request)?;
 
+    let strategy = deps
+        .strategies
+        .iter()
+        .find(|candidate| candidate.method() == request.method)
+        .ok_or_else(|| DomainError::OsError {
+            operation: "select_strategy",
+            code: 0,
+            message: format!("no strategy registered for {}", request.method),
+        })?;
+
     let pid = request.target_pid;
     let target_info = deps
         .enumerator
         .find_by_pid(pid)?
         .ok_or(DomainError::ProcessNotFound { pid })?;
-    preflight_target_access(deps, &target_info)?;
+    preflight_target_access(deps, request, &target_info)?;
 
     let canonical_path = deps.path_resolver.resolve(&request.dll_path)?;
     validate_dll_path(&canonical_path)?;
@@ -67,16 +77,6 @@ pub(crate) fn run_injection_pipeline(
         canonical_path,
     )?;
 
-    let strategy = deps
-        .strategies
-        .iter()
-        .find(|candidate| candidate.method() == request.method)
-        .ok_or_else(|| DomainError::OsError {
-            operation: "select_strategy",
-            code: 0,
-            message: format!("no strategy registered for {}", request.method),
-        })?;
-
     let mut bridge = CallbackProgressSink::new(pid, state, history, emit);
     let outcome = strategy.inject(deps.opener.as_ref(), &validated, &mut bridge);
     bridge.finalize(&outcome);
@@ -85,8 +85,14 @@ pub(crate) fn run_injection_pipeline(
 
 fn preflight_target_access(
     deps: &ServiceDependencies,
+    request: &InjectionRequest,
     target: &ProcessInfo,
 ) -> Result<(), DomainError> {
+    if let Some(expected_ct) = request.expected_creation_time
+        && target.creation_time != Some(expected_ct)
+    {
+        return Err(DomainError::ProcessExited { pid: target.pid });
+    }
     if !target.accessible || !target.injectable {
         return Err(DomainError::AccessDenied {
             pid: target.pid,
@@ -145,7 +151,7 @@ struct CallbackProgressSink<'a, F: FnMut(AppEvent) + Send> {
     state: &'a mut OperationState,
     history: &'a mut EventHistory,
     emit: &'a mut F,
-    emitted_any: bool,
+    reached_execution: bool,
     deferred_completed: Option<InjectionEvent>,
 }
 
@@ -161,7 +167,7 @@ impl<'a, F: FnMut(AppEvent) + Send> CallbackProgressSink<'a, F> {
             state,
             history,
             emit,
-            emitted_any: false,
+            reached_execution: false,
             deferred_completed: None,
         }
     }
@@ -173,6 +179,11 @@ impl<'a, F: FnMut(AppEvent) + Send> CallbackProgressSink<'a, F> {
         };
         if let Ok(updated) = self.state.transition_to(next) {
             *self.state = updated;
+            if stage.ordinal() >= InjectionStage::CreatingRemoteThread.ordinal()
+                && stage != InjectionStage::Failed
+            {
+                self.reached_execution = true;
+            }
             (self.emit)(AppEvent::StateChanged(updated));
             true
         } else {
@@ -185,24 +196,23 @@ impl<'a, F: FnMut(AppEvent) + Send> CallbackProgressSink<'a, F> {
             // Discard any buffered `Completed` progress event if the strategy returned `Err`.
             return;
         }
-        if !self.emitted_any {
-            // Silent strategy succeeded without emitting intermediate progress events:
-            // advance deterministically through execution -> Completed before `Succeeded`.
+        if !self.reached_execution {
+            // Strategy returned `Ok` without emitting an execution-phase stage: advance cleanly
+            // through `CreatingRemoteThread` so `OperationState::Succeeded` cannot be rejected.
             let _ = self.advance_state(InjectionStage::CreatingRemoteThread);
-            let _ = self.advance_state(InjectionStage::Completed);
-            return;
         }
-        if let Some(completed_event) = self.deferred_completed.take()
-            && self.advance_state(InjectionStage::Completed)
-        {
-            (self.emit)(AppEvent::InjectionProgress(completed_event));
+        if let Some(completed_event) = self.deferred_completed.take() {
+            if self.advance_state(InjectionStage::Completed) {
+                (self.emit)(AppEvent::InjectionProgress(completed_event));
+            }
+        } else {
+            let _ = self.advance_state(InjectionStage::Completed);
         }
     }
 }
 
 impl<F: FnMut(AppEvent) + Send> ProgressSink for CallbackProgressSink<'_, F> {
     fn emit(&mut self, event: InjectionEvent) {
-        self.emitted_any = true;
         tracing::info!(
             pid = %self.pid,
             stage = %event.stage,
